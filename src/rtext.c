@@ -1925,7 +1925,8 @@ char *TextReplaceAlloc(const char *text, const char *search, const char *replace
         for (count = 0; (temp = strstr(insertPoint, search)); count++) insertPoint = temp + searchLen;
 
         // Allocate returning string and point temp to it
-        int tempLen = textLen + (replaceLen - searchLen)*count + 1;
+        int tempLen = textLen + count*(replaceLen - searchLen) + 1;
+
         temp = result = (char *)RL_CALLOC(tempLen, sizeof(char));
 
         // First time through the loop, all the variable are set correctly from here on,
@@ -2101,7 +2102,7 @@ char *TextJoin(char **textList, int count, const char *delimiter)
         int textLength = TextLength(textList[i]);
 
         // Make sure joined text could fit inside MAX_TEXT_BUFFER_LENGTH
-        if ((totalLength + textLength + delimiterLen) < MAX_TEXT_BUFFER_LENGTH)
+        if ((totalLength + textLength + ((i < (count - 1))? delimiterLen : 0)) < MAX_TEXT_BUFFER_LENGTH)
         {
             memcpy(textPtr, textList[i], textLength);
             totalLength += textLength;

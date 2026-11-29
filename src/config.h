@@ -72,10 +72,6 @@
     // Include pseudo-random numbers generator (rprand.h), based on Xoshiro128** and SplitMix64
     #define SUPPORT_RPRAND_GENERATOR        1
 #endif
-#ifndef SUPPORT_MOUSE_GESTURES
-    // Mouse gestures are directly mapped like touches and processed by the gestures system
-    #define SUPPORT_MOUSE_GESTURES          1
-#endif
 #ifndef SUPPORT_SSH_KEYBOARD_RPI
     // Reconfigure standard input to receive key inputs, works with SSH connection
     #define SUPPORT_SSH_KEYBOARD_RPI        1
@@ -112,16 +108,6 @@
     // By default EndDrawing() does this job: draws everything + SwapScreenBuffer() + manage frame timing + PollInputEvents()
     // Enabling this flag allows manual control of the frame processes, use at your own risk
     #define SUPPORT_CUSTOM_FRAME_CONTROL    0       // Disabled by default
-#endif
-#ifndef SUPPORT_CLIPBOARD_IMAGE
-    // Support for clipboard image loading
-    // NOTE: Only working on SDL3, GLFW (Windows) and RGFW (Windows)
-    // WARNING: It requires support for some additional flags:
-    //  - SUPPORT_MODULE_RTEXTURES
-    //  - SUPPORT_FILEFORMAT_BMP (Windows clipboard)
-    //  - SUPPORT_FILEFORMAT_PNG (Wayland clipboard)
-    //  - SUPPORT_FILEFORMAT_JPG
-    #define SUPPORT_CLIPBOARD_IMAGE         1
 #endif
 
 // rcore: Configuration values
