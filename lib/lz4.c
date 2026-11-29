@@ -1066,9 +1066,7 @@ LZ4_FORCE_INLINE int LZ4_compress_generic_validated(
     assert(ip != NULL);
     if (tableType == byU16) assert(inputSize<LZ4_64Klimit);  /* Size too large (not within 64K limit) */
     if (tableType == byPtr) assert(dictDirective==noDict);   /* only supported use case with byPtr */
-    /* If init conditions are not met, we don't have to mark stream
-     * as having dirty context, since no action was taken yet */
-    if (outputDirective == fillOutput && maxOutputSize < 1) { return 0; } /* Impossible to store anything */
+    assert(outputDirective == notLimited || maxOutputSize >= 1);   /* checked by LZ4_compress_generic() */
     assert(acceleration >= 1);
 
     /* resume : candidates are within source (see LZ4_compress_generic()) */
@@ -1482,10 +1480,9 @@ LZ4_FORCE_INLINE int LZ4_compress_generic(
                 srcSize, dstCapacity);
 
     if ((U32)srcSize > (U32)LZ4_MAX_INPUT_SIZE) { return 0; }  /* Unsupported srcSize, too large (or negative) */
+    if (outputDirective != notLimited && dstCapacity <= 0) return 0;  /* no room, or negative capacity : nothing can be written */
     if (srcSize == 0) {   /* src == NULL supported if srcSize == 0 */
-        if (outputDirective != notLimited && dstCapacity <= 0) return 0;  /* no output, can't write anything */
         DEBUGLOG(5, "Generating an empty block");
-        assert(outputDirective == notLimited || dstCapacity >= 1);
         assert(dst != NULL);
         dst[0] = 0;
         if (outputDirective == fillOutput) {
@@ -1804,6 +1801,13 @@ void LZ4_attach_dictionary(LZ4_stream_t* workingStream, const LZ4_stream_t* dict
              dictCtx != NULL ? dictCtx->dictSize : 0);
 
     if (dictCtx != NULL) {
+        /* The dictionary replaces the stream history (see lz4.h) : drop it, as LZ4F_initStream() does.
+         * The reset also adds a 64 KB gap to the indexes, which keeps them at or above the dictionary's :
+         * dictDelta = startIndex - dictCtx->currentOffset (see LZ4_compress_generic_validated()) must not wrap.
+         */
+        if ((dictCtx->dictSize != 0) && (workingStream->internal_donotuse.currentOffset != 0)) {
+            LZ4_resetStream_fast(workingStream);
+        }
         /* If the current offset is zero, we will never look in the
          * external dictionary context, since there is no value a table
          * entry can take that indicate a miss. In that case, we need
@@ -1814,6 +1818,7 @@ void LZ4_attach_dictionary(LZ4_stream_t* workingStream, const LZ4_stream_t* dict
             /* no longer a cleared table : LZ4_prepareTable() must check it */
             workingStream->internal_donotuse.tableType = (U32)byU32;
         }
+        assert(dictCtx->dictSize == 0 || workingStream->internal_donotuse.currentOffset >= dictCtx->currentOffset);
 
         /* Don't actually attach an empty dictionary.
          */
@@ -2364,7 +2369,7 @@ LZ4_decompress_generic(
                 }
                 ml += addl;
                 DEBUGLOG(7, "  long match length == %u", (unsigned)ml + MINMATCH);
-                if (unlikely((uptrval)(op)+ml<(uptrval)op)) { goto _output_error; } /* overflow detection */
+                if (unlikely((uptrval)(op)+ml+MINMATCH<(uptrval)op)) { goto _output_error; } /* overflow detection */
             }
             ml += MINMATCH;
 
@@ -2534,7 +2539,7 @@ LZ4_decompress_generic(
                 size_t const addl = read_variable_length(&ip, iend - (1 + LASTLITERALS));
                 if (addl == rvl_error) { goto _output_error; }
                 ml += addl;
-                if (unlikely((uptrval)(op)+ml<(uptrval)op)) goto _output_error;   /* overflow detection */
+                if (unlikely((uptrval)(op)+ml+MINMATCH<(uptrval)op)) goto _output_error;   /* overflow detection */
             }
             ml += MINMATCH;
 

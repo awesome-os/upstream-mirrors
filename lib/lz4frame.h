@@ -235,7 +235,7 @@ typedef struct {
  *  - Output only depends on content, parameters and flush points :
  *    never on nbWorkers value (>= 1), scheduling, input slicing, nor stableSrc.
  *  - With independent blocks, output is identical to nbWorkers == 0.
- *  - Jobs are 1 MB (whole nb of blocks), or a single block when larger.
+ *  - Jobs are 512 KB (whole nb of blocks), or a single block when larger.
  *    With linked blocks, each job restarts with previous 64 KB as dictionary :
  *    output can differ (slightly) from nbWorkers == 0.
  *  - Streaming (LZ4F_compressUpdate()) : output lags behind input,
@@ -859,6 +859,15 @@ LZ4FLIB_STATIC_API size_t LZ4F_getBlockSize(LZ4F_blockSizeID_t blockSizeID);
  *           otherwise the cap applied to LZ4F_preferences_t.nbWorkers (1024, or 128 on 32-bit systems).
 **/
 LZ4FLIB_STATIC_API unsigned LZ4F_getMaxNbWorkers(void);
+
+/*! LZ4F_MT_JOBSIZE : v1.11.2+ (experimental, see LZ4F_preferences_t.nbWorkers)
+ *  Multi-threaded compression cuts input into jobs of a whole nb of blocks, up to LZ4F_MT_JOBSIZE,
+ *  or a single block when larger. With linked blocks, job boundaries are part of the output.
+ *  Defining another value when compiling the library is meant for tests only : it changes output of linked blocks.
+**/
+#ifndef LZ4F_MT_JOBSIZE
+#  define LZ4F_MT_JOBSIZE (512 << 10)
+#endif
 
 /*! LZ4F_uncompressedUpdate() : deprecated (v1.11.0)
  *  Same as LZ4F_compressUpdate() with LZ4F_compressOptions_t.uncompressed == 1 : prefer this option.

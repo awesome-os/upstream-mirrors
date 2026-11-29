@@ -417,7 +417,8 @@ static int LZ4HC_encodeLastLiterals (
     size_t lastRunSize = (size_t)(iend - anchor);  /* literals */
     size_t llAdd = (lastRunSize + 255 - RUN_MASK) / 255;
     size_t const totalSize = 1 + llAdd + lastRunSize;
-    if (limit && (op + totalSize > dstEnd)) {
+    assert(!limit || op <= dstEnd);
+    if (limit && ((size_t)(dstEnd - op) < totalSize)) {   /* compares sizes, as op + totalSize could exceed the address space */
         if (limit == limitedOutput) return 1;  /* not enough space in dst */
         /* adapt lastRunSize to fill dst */
         lastRunSize  = (size_t)(dstEnd - op) - 1 /*token*/;
@@ -470,7 +471,7 @@ static void LZ4HC_encodeLastSequence_fillOutput (
     BYTE* const maxLitPos = oend - 3; /* 2 for offset, 1 for token */
     DEBUGLOG(6, "Last sequence is overflowing : %u literals, %u remaining space",
                 (unsigned)ll, (unsigned)(oend - op));
-    if (op + ll_totalCost <= maxLitPos) {
+    if ((op <= maxLitPos) && (ll_totalCost <= (size_t)(maxLitPos - op))) {   /* compares sizes, as op + ll_totalCost could exceed the address space */
         /* ll validated; now adjust match length */
         size_t const bytesLeftForMl = (size_t)(maxLitPos - (op+ll_totalCost));
         size_t const maxMlSize = MINMATCH + (ML_MASK-1) + (bytesLeftForMl * 255);
@@ -1857,15 +1858,15 @@ int LZ4_compress_HC_continue_destSize (LZ4_streamHC_t* LZ4_streamHCPtr, const ch
 int LZ4_saveDictHC (LZ4_streamHC_t* LZ4_streamHCPtr, char* safeBuffer, int dictSize)
 {
     LZ4HC_CCtx_internal* const streamPtr = &LZ4_streamHCPtr->internal_donotuse;
-    int const prefixSize = (int)(streamPtr->end - streamPtr->prefixStart);
+    size_t const prefixSize = (size_t)(streamPtr->end - streamPtr->prefixStart);   /* can exceed INT_MAX */
     DEBUGLOG(5, "LZ4_saveDictHC(%p, %p, %d)", LZ4_streamHCPtr, safeBuffer, dictSize);
     /* nothing compressed yet (new or reset stream) : nothing to save,
      * the stream remains to be initialized by next compression (attached dictionary included) */
     if (streamPtr->prefixStart == NULL) return 0;
-    assert(prefixSize >= 0);
+    assert(streamPtr->end >= streamPtr->prefixStart);
     if (dictSize > 64 KB) dictSize = 64 KB;
     if (dictSize < 4) dictSize = 0;
-    if (dictSize > prefixSize) dictSize = prefixSize;
+    if ((size_t)dictSize > prefixSize) dictSize = (int)prefixSize;   /* 0 <= dictSize <= 64 KB : prefixSize fits */
     if (safeBuffer == NULL) assert(dictSize == 0); /* a NULL buffer with !0 size is invalid */
     if (dictSize > 0)
         LZ4_memmove(safeBuffer, streamPtr->end - dictSize, (size_t)dictSize);

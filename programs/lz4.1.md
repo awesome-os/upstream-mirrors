@@ -148,7 +148,7 @@ only the latest one will be applied.
   When `0`, or none provided: automatically determined from nb of detected cores,
   leaving 1 + a quarter of them to the rest of the system.
   In both cases, within memory budget (see `--memory`), with a warning when it reduces `#`,
-  and no more threads than the jobs of each file (1 MB, or a single block when larger).
+  and no more threads than the jobs of each file (512 KB, or a single block when larger).
   At most 1024 threads (128 on 32-bit systems).
   Ignored with a custom block size (see `-B#`).
   Compressed output doesn't depend on `#`, nor on multithreading support.
@@ -180,6 +180,9 @@ only the latest one will be applied.
 
   If the target file already exists, overwrite it without prompting.
 
+  When writing a file, read a source which is a symbolic link,
+  instead of refusing it, as `gzip` does.
+
   When used with `--decompress` and `lz4` cannot recognize the type of
   the source file, copy the source file as is to standard output.
   This allows `lz4cat --force` to be used like `cat (1)` for files
@@ -199,7 +202,8 @@ only the latest one will be applied.
 * `-r` :
   operate recursively on directories.
   This mode also sets `-m` (multiple input files).
-  Symbolic links to directories found within them are not followed.
+  Symbolic links found within them are not followed, as `gzip` does without `-f`,
+  and even with `-f`.
 
 * `-B#`:
   Block size \[4-7\](default : 7)<br/>

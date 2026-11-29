@@ -4,6 +4,7 @@ cli  : decompression keeps an existing output file when the source can't be open
 cli  : `lz4 - file` no longer consumes a line of piped input as the overwrite confirmation, by @immanuwell
 cli  : automatic nb of compression threads (default) leaves more cores to the rest of the system : 1 + 1/4 of them (was 1 + 1/8)
 cli  : `--no-frame-crc` no longer skips block checksums on decompression (`--no-crc` does)
+cli  : like `gzip`, a source which is a symbolic link is refused when writing a file, unless `-f` ; `-r` ignores symbolic links, even with `-f`
 fix  : in-place decompression: wrong margin since v1.11.0 due to larger stripes: recompile with the enlarged `LZ4_DECOMPRESS_INPLACE_MARGIN()`, reported by @arshsmith1
 fix  : `lz4 -l` started a thread per core at once, and could fail under a limit of processes, notably from standard input (since v1.10.0)
 perf : faster decompression with a dictionary (up to +38% on small blocks)
@@ -11,6 +12,7 @@ perf : faster content checksums in gcc builds for x86-64 without SSE4.1, the def
 perf : faster `lz4 -d` and `lz4 -t` on frames with a content checksum (the default) : verified by a dedicated thread, up to +39% on silesia
 perf : lower latency of `lz4 -d` on slow inputs : the first block of a frame is decoded as it arrives (first byte at 1 Gb/s : 40 ms -> 3 ms)
 perf : faster multi-threaded compression with a content checksum (the default) : hashed by a dedicated thread, up to +40% at fast levels
+perf : multi-threaded compression with 64 KB and 256 KB blocks : jobs of 512 KB (was 1 MB) : inputs of 0.5 to 1 MB up to x1.9 faster, earlier output, half the memory (linked blocks : output changes)
 api  : `LZ4F_setProgressiveDecoding()` (static) : `LZ4F_decompress()` outputs the first block of each frame as it arrives
 api  : `LZ4_decompress_incomplete()` (static) : decodes the beginning of a block, before the rest is available
 api  : `LZ4F_decompressOptions_t.skipChecksums` can skip only block checksums, or only the content checksum (`LZ4F_skipChecksums_t`)

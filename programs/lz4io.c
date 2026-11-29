@@ -244,6 +244,7 @@ int LZ4IO_defaultNbWorkers(void)
 struct LZ4IO_prefs_s {
     int passThrough;
     int overwrite;
+    int followLinks;   /* --force : a source reached through a symbolic link is read even when writing a file */
     int testMode;
     int blockSizeId;
     size_t blockSize;
@@ -275,6 +276,7 @@ LZ4IO_prefs_t* LZ4IO_defaultPreferences(void)
     if (!prefs) END_PROCESS(11, "Can't even allocate LZ4IO preferences");
     prefs->passThrough = 0;
     prefs->overwrite = 1;
+    prefs->followLinks = 0;
     prefs->testMode = 0;
     LZ4IO_setBlockSizeID(prefs, LZ4IO_BLOCKSIZEID_DEFAULT);
     prefs->blockChecksum = 0;
@@ -334,6 +336,13 @@ int LZ4IO_setOverwrite(LZ4IO_prefs_t* const prefs, int yes)
 {
    prefs->overwrite = (yes!=0);
    return prefs->overwrite;
+}
+
+/* Default setting : followLinks = 0; return : followLinks mode (0/1) */
+int LZ4IO_setFollowLinks(LZ4IO_prefs_t* const prefs, int yes)
+{
+   prefs->followLinks = (yes!=0);
+   return prefs->followLinks;
 }
 
 /* Default setting : testMode = 0; return : testMode (0/1) */
@@ -468,10 +477,18 @@ static int LZ4IO_isSkippableMagicNumber(unsigned int magic) {
 }
 
 
+/* @return : 1 if a source reached through a symbolic link can be read to produce @dstFileName :
+ * when no file is written (stdout, /dev/null), or with --force, as gzip does */
+static int LZ4IO_followSrcLink(const char* dstFileName, const LZ4IO_prefs_t* prefs)
+{
+    return prefs->followLinks || LZ4IO_isStdout(dstFileName) || LZ4IO_isDevNull(dstFileName);
+}
+
 /** LZ4IO_openSrcFile() :
  * condition : `srcFileName` must be non-NULL.
- * @result : FILE* to `dstFileName`, or NULL if it fails */
-static FILE* LZ4IO_openSrcFile(const char* srcFileName)
+ * @followLink : 0 refuses a `srcFileName` which is a symbolic link
+ * @result : FILE* to `srcFileName`, or NULL if it fails */
+static FILE* LZ4IO_openSrcFile(const char* srcFileName, int followLink)
 {
     FILE* f;
 
@@ -487,6 +504,23 @@ static FILE* LZ4IO_openSrcFile(const char* srcFileName)
         return NULL;
     }
 
+#if (PLATFORM_POSIX_VERSION >= 1) && defined(O_NOFOLLOW)
+    if (!followLink) {   /* checked by open() itself : the file can't be replaced by a link in between */
+        int const fd = open(srcFileName, O_RDONLY | O_NOFOLLOW);
+        f = (fd < 0) ? NULL : fdopen(fd, "rb");
+        if (f == NULL) {
+            int const err = errno;
+            if (fd >= 0) close(fd);
+            if (UTIL_isLink(srcFileName)) {
+                DISPLAYLEVEL(1, "lz4: %s is a symbolic link -- ignored (-f to follow it) \n", srcFileName);
+            } else {
+                DISPLAYLEVEL(1, "%s: %s \n", srcFileName, strerror(err));
+        }   }
+        return f;
+    }
+#else
+    (void)followLink;
+#endif
     f = fopen(srcFileName, "rb");
     if (f==NULL) DISPLAYLEVEL(1, "%s: %s \n", srcFileName, strerror(errno));
     return f;
@@ -1073,7 +1107,7 @@ static int LZ4IO_compressLegacy_internal(unsigned long long* readSize,
 {
     int clResult = 0;
     compress_f const compressionFunction = (compressionlevel < LZ4HC_CLEVEL_MIN) ? LZ4IO_compressBlockLegacy_fast : LZ4IO_compressBlockLegacy_HC;
-    FILE* const finput = LZ4IO_openSrcFile(input_filename);
+    FILE* const finput = LZ4IO_openSrcFile(input_filename, LZ4IO_followSrcLink(output_filename, prefs));
     FILE* foutput = NULL;
     TPool* tPool = NULL;
     TPool* const wPool = TPool_create(1, 4);
@@ -1272,7 +1306,7 @@ static void* LZ4IO_createDict(size_t* dictSize, const char* dictFilename)
     if (!circularBuf)
         END_PROCESS(25, "Allocation error : not enough memory for circular buffer");
 
-    dictFile = LZ4IO_openSrcFile(dictFilename);
+    dictFile = LZ4IO_openSrcFile(dictFilename, 1);
     if (!dictFile)
         END_PROCESS(27, "Dictionary error : could not open dictionary file");
 
@@ -1356,13 +1390,13 @@ size_t LZ4IO_framePreferences(const LZ4IO_prefs_t* io_prefs, LZ4F_preferences_t*
 #  define LZ4IO_MEMORY_BUDGET ((sizeof(size_t) < 8) ? ((U64)1 << 30) : ((U64)4 << 30))
 #endif
 
-/* size of liblz4 compression jobs (see LZ4F_mtJobSize()) : 1 MB, or a single block when larger */
+/* size of liblz4 compression jobs (see LZ4F_MT_JOBSIZE) : a whole nb of blocks, or a single block when larger */
 static size_t LZ4IO_jobSize(const LZ4F_preferences_t* prefs)
 {
     size_t const bs = LZ4F_getBlockSize(prefs->frameInfo.blockSizeID);
     size_t const blockSize = LZ4F_isError(bs) ? 4 MB : bs;
-    if (blockSize >= 1 MB) return blockSize;
-    return ((1 MB) / blockSize) * blockSize;
+    if (blockSize >= LZ4F_MT_JOBSIZE) return blockSize;
+    return (LZ4F_MT_JOBSIZE / blockSize) * blockSize;
 }
 
 /* estimated memory of frame compression with @nbWorkers :
@@ -1634,6 +1668,11 @@ LZ4IO_compressFrame(unsigned long long* srcSizePtr, unsigned char frameTail[4],
     const size_t blockSize = io_prefs->blockSize;
     /* custom block sizes : one block per invocation (see LZ4IO_createCResources()) */
     const size_t chunkSize = LZ4IO_customBlockSize(io_prefs) ? blockSize : ress->srcBufferSize;
+    /* multi-threaded : input is read by pieces of one job, so that output starts sooner (latency in pipelines),
+     * and reading continues while jobs are compressed. A job starts once full, and remains read in place when memory-mapped ;
+     * output doesn't depend on it. A job holds at least one block : single-block input is still detected.
+     * Not in single-threaded mode, where output of linked blocks depends on the size of each invocation (see BMK_compressFrame()) */
+    const size_t pieceSize = prefs.nbWorkers ? MIN(chunkSize, LZ4IO_jobSize(&prefs)) : chunkSize;
     /* memory-mapped input is released (only a memory hint) behind input still read by liblz4 :
      * up to 2*nbWorkers+1 jobs in flight (see LZ4F_MT_NBSLOTS() in lz4frame.c), and the 64 KB of history before them */
     size_t const releaseLag = (2 * (size_t)prefs.nbWorkers + 1) * LZ4IO_jobSize(&prefs) + 64 KB;
@@ -1648,7 +1687,7 @@ LZ4IO_compressFrame(unsigned long long* srcSizePtr, unsigned char frameTail[4],
     cOpts.stableSrc = (input->map && prefs.nbWorkers) ? LZ4F_srcStableUntilFlush : LZ4F_srcUnstable;
 
     /* read first chunk */
-    readSize  = LZ4IO_readInput(input, chunkSize, &chunk);
+    readSize  = LZ4IO_readInput(input, pieceSize, &chunk);
     if (ferror(input->file)) END_PROCESS(40, "Error reading %s ", srcFileName);
     filesize += readSize;
 
@@ -1696,7 +1735,7 @@ LZ4IO_compressFrame(unsigned long long* srcSizePtr, unsigned char frameTail[4],
 
             /* Read next chunk */
             LZ4IO_releaseInput(input, releaseLag);
-            readSize  = LZ4IO_readInput(input, chunkSize, &chunk);
+            readSize  = LZ4IO_readInput(input, pieceSize, &chunk);
             filesize += readSize;
         }
         if (ferror(input->file)) END_PROCESS(47, "Error reading %s ", srcFileName);
@@ -1737,7 +1776,7 @@ LZ4IO_compressFilename_extRess(unsigned long long* inStreamSize,
     LZ4IO_srcState_t srcState;
     unsigned char frameTail[4];    /* last bytes of the frame (content checksum) */
     FILE* dstFile;
-    FILE* const srcFile = LZ4IO_openSrcFile(srcFileName);
+    FILE* const srcFile = LZ4IO_openSrcFile(srcFileName, LZ4IO_followSrcLink(dstFileName, io_prefs));
     *inStreamSize = 0;
     if (srcFile == NULL) return 1;
     srcState = LZ4IO_getSrcState(srcFile);
@@ -1770,10 +1809,10 @@ LZ4IO_compressFilename_extRess(unsigned long long* inStreamSize,
             if (nbJobs < prefs.nbWorkers) prefs.nbWorkers = (unsigned)nbJobs;
             ress->nbWorkers = prefs.nbWorkers;
     }   }
-    /* with independent blocks, a file fitting into a single job is compressed by the calling thread,
-     * without job buffers : same output, and worker threads remain available for next files.
-     * Not with linked blocks : single-threaded output can then depend on stableSrc (memory-mapped input) */
-    if (prefs.nbWorkers && (prefs.frameInfo.blockMode == LZ4F_blockIndependent)) {
+    /* a file fitting into a single job is compressed by the calling thread, without job buffers :
+     * same output, also with linked blocks (single-threaded input is never stableSrc, see LZ4IO_compressFrame()),
+     * and worker threads remain available for next files */
+    if (prefs.nbWorkers) {
         U64 const fileSize = UTIL_getOpenFileSize(srcFile);   /* 0 : unknown (ex: stdin) */
         if (fileSize && (fileSize <= LZ4IO_jobSize(&prefs))) prefs.nbWorkers = 0;
     }
@@ -2917,7 +2956,7 @@ LZ4IO_decompressSrcFile(unsigned long long* outGenSize,
 
     /* Open the source first : a source that can't be opened must leave the
      * destination untouched, as compression does (LZ4IO_compressFilename_extRess) */
-    FILE* const finput = LZ4IO_openSrcFile(input_filename);
+    FILE* const finput = LZ4IO_openSrcFile(input_filename, LZ4IO_followSrcLink(output_filename, prefs));
     if (finput==NULL) return 1;
     if (dstShared) {
         foutput = ress.dstFile;   /* shared destination (stdout, /dev/null) : already open */
@@ -3190,7 +3229,7 @@ LZ4IO_getCompressedFileInfo(LZ4IO_cFileInfo_t* cfinfo, const char* input_filenam
 {
     LZ4IO_infoResult result = LZ4IO_format_not_known;  /* default result (error) */
     unsigned char buffer[LZ4F_HEADER_SIZE_MAX];
-    FILE* const finput = LZ4IO_openSrcFile(input_filename);
+    FILE* const finput = LZ4IO_openSrcFile(input_filename, 1);
 
     if (finput == NULL) return LZ4IO_not_a_file;
     cfinfo->fileSize = UTIL_getOpenFileSize(finput);
