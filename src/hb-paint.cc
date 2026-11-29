@@ -261,10 +261,10 @@ HB_PAINT_FUNCS_IMPLEMENT_CALLBACKS
  *
  * The initial reference count of 1 should be released with hb_paint_funcs_destroy()
  * when you are done using the #hb_paint_funcs_t. This function never returns
- * `NULL`. If memory cannot be allocated, a special singleton #hb_paint_funcs_t
- * object will be returned.
+ * `NULL`.
  *
- * Returns value: (transfer full): the paint-functions structure
+ * Return value: (transfer full): The paint-functions structure, or
+ * hb_paint_funcs_get_empty() on allocation failure.
  *
  * Since: 7.0.0
  */
@@ -499,9 +499,10 @@ hb_paint_get_budget_remaining (hb_paint_funcs_t *funcs, void *paint_data)
  * hb_color_line_get_color_stops:
  * @color_line: a #hb_color_line_t object
  * @start: the index of the first color stop to return
- * @count: (inout) (optional): Input = the maximum number of feature tags to return;
- *     Output = the actual number of feature tags returned (may be zero)
- * @color_stops: (out) (array length=count) (optional): Array of #hb_color_stop_t to populate
+ * @count: (inout) (optional): Input = the maximum number of color stops to return;
+ *     Output = the actual number of color stops returned (may be zero)
+ * @color_stops: (out caller-allocates) (array length=count) (optional): Array of #hb_color_stop_t to populate.
+ *     May be `NULL` only if @count is `NULL` or zero.
  *
  * Fetches a list of color stops from the given color line object.
  *
@@ -519,6 +520,8 @@ hb_color_line_get_color_stops (hb_color_line_t *color_line,
                                unsigned int *count,
                                hb_color_stop_t *color_stops)
 {
+  if (count && !color_stops) *count = 0;
+
   return color_line->get_color_stops (color_line,
 				      color_line->data,
 				      start, count,
@@ -636,6 +639,8 @@ hb_paint_color_glyph (hb_paint_funcs_t *funcs, void *paint_data,
                       hb_codepoint_t glyph,
                       hb_font_t *font)
 {
+  /* A callback is owed a font.  Hand it the empty one for none. */
+  if (unlikely (!font)) font = hb_font_get_empty ();
   return funcs->color_glyph (paint_data, glyph, font);
 }
 
@@ -660,6 +665,8 @@ hb_paint_fill_glyph (hb_paint_funcs_t *funcs, void *paint_data,
                      hb_bool_t is_foreground,
                      hb_color_t color)
 {
+  /* A callback is owed a font.  Hand it the empty one for none. */
+  if (unlikely (!font)) font = hb_font_get_empty ();
   funcs->fill_glyph (paint_data, glyph, font, is_foreground, color);
 }
 
@@ -679,6 +686,8 @@ hb_paint_push_clip_glyph (hb_paint_funcs_t *funcs, void *paint_data,
                           hb_codepoint_t glyph,
                           hb_font_t *font)
 {
+  /* A callback is owed a font.  Hand it the empty one for none. */
+  if (unlikely (!font)) font = hb_font_get_empty ();
   funcs->push_clip_glyph (paint_data, glyph, font);
 }
 
@@ -825,6 +834,8 @@ hb_paint_image (hb_paint_funcs_t *funcs, void *paint_data,
                 HB_UNUSED float slant,
                 hb_glyph_extents_t *extents)
 {
+  /* A callback is owed a blob.  Hand it the empty one for none. */
+  if (unlikely (!image)) image = hb_blob_get_empty ();
   funcs->image (paint_data, image, width, height, format, 0.f, extents);
 }
 

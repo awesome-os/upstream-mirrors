@@ -344,9 +344,10 @@ hb_ot_layout_get_glyphs_in_class (hb_face_t                  *face,
  * @face: The #hb_face_t to work on
  * @glyph: The #hb_codepoint_t code point to query
  * @start_offset: offset of the first attachment point to retrieve
- * @point_count: (inout) (nullable): Input = the maximum number of attachment points to return;
+ * @point_count: (inout) (optional): Input = the maximum number of attachment points to return;
  *               Output = the actual number of attachment points returned (may be zero)
- * @point_array: (out) (array length=point_count) (nullable): The array of attachment points found for the query
+ * @point_array: (out caller-allocates) (array length=point_count) (optional): The array of attachment points found for the query.
+ *               May be `NULL` only if @point_count is `NULL` or zero.
  *
  * Fetches a list of all attachment points for the specified glyph in the GDEF
  * table of the face. The list returned will begin at the offset provided.
@@ -363,6 +364,8 @@ hb_ot_layout_get_attach_points (hb_face_t      *face,
 				unsigned int   *point_count /* IN/OUT */,
 				unsigned int   *point_array /* OUT */)
 {
+  if (point_count && !point_array) *point_count = 0;
+
   return face->table.GDEF->table->get_attach_points (glyph,
 						     start_offset,
 						     point_count,
@@ -374,9 +377,10 @@ hb_ot_layout_get_attach_points (hb_face_t      *face,
  * @direction: The #hb_direction_t text direction to use
  * @glyph: The #hb_codepoint_t code point to query
  * @start_offset: offset of the first caret position to retrieve
- * @caret_count: (inout) (nullable): Input = the maximum number of caret positions to return;
+ * @caret_count: (inout) (optional): Input = the maximum number of caret positions to return;
  *               Output = the actual number of caret positions returned (may be zero)
- * @caret_array: (out) (array length=caret_count) (nullable): The array of caret positions found for the query
+ * @caret_array: (out caller-allocates) (array length=caret_count) (optional): The array of caret positions found for the query.
+ *               May be `NULL` only if @caret_count is `NULL` or zero.
  *
  * Fetches a list of the caret positions defined for a ligature glyph in the GDEF
  * table of the font. The list returned will begin at the offset provided.
@@ -399,6 +403,8 @@ hb_ot_layout_get_ligature_carets (hb_font_t      *font,
 				  unsigned int   *caret_count /* IN/OUT */,
 				  hb_position_t  *caret_array /* OUT */)
 {
+  if (caret_count && !caret_array) *caret_count = 0;
+
   return font->face->table.GDEF->table->get_lig_carets (font, direction, glyph, start_offset, caret_count, caret_array);
 }
 #endif
@@ -425,9 +431,10 @@ get_gsubgpos_table (hb_face_t *face,
  * @face: #hb_face_t to work upon
  * @table_tag: #HB_OT_TAG_GSUB or #HB_OT_TAG_GPOS
  * @start_offset: offset of the first script tag to retrieve
- * @script_count: (inout) (nullable): Input = the maximum number of script tags to return;
+ * @script_count: (inout) (optional): Input = the maximum number of script tags to return;
  *                Output = the actual number of script tags returned (may be zero)
- * @script_tags: (out) (array length=script_count) (nullable): The array of #hb_tag_t script tags found for the query
+ * @script_tags: (out caller-allocates) (array length=script_count) (optional): The array of #hb_tag_t script tags found for the query.
+ *               May be `NULL` only if @script_count is `NULL` or zero.
  *
  * Fetches a list of all scripts enumerated in the specified face's GSUB table
  * or GPOS table. The list returned will begin at the offset provided.
@@ -442,6 +449,8 @@ hb_ot_layout_table_get_script_tags (hb_face_t    *face,
 				    unsigned int *script_count /* IN/OUT */,
 				    hb_tag_t     *script_tags  /* OUT */)
 {
+  if (script_count && !script_tags) *script_count = 0;
+
   const OT::GSUBGPOS &g = get_gsubgpos_table (face, table_tag);
 
   return g.get_script_tags (start_offset, script_count, script_tags);
@@ -594,9 +603,10 @@ hb_ot_layout_table_select_script (hb_face_t      *face,
  * @face: #hb_face_t to work upon
  * @table_tag: #HB_OT_TAG_GSUB or #HB_OT_TAG_GPOS
  * @start_offset: offset of the first feature tag to retrieve
- * @feature_count: (inout) (nullable): Input = the maximum number of feature tags to return;
+ * @feature_count: (inout) (optional): Input = the maximum number of feature tags to return;
  *                 Output = the actual number of feature tags returned (may be zero)
- * @feature_tags: (out) (array length=feature_count) (nullable): Array of feature tags found in the table
+ * @feature_tags: (out caller-allocates) (array length=feature_count) (optional): Array of feature tags found in the table.
+ *                May be `NULL` only if @feature_count is `NULL` or zero.
  *
  * Fetches a list of all feature tags in the given face's GSUB or GPOS table.
  * Note that there might be duplicate feature tags, belonging to different
@@ -614,6 +624,8 @@ hb_ot_layout_table_get_feature_tags (hb_face_t    *face,
 				     unsigned int *feature_count /* IN/OUT */,
 				     hb_tag_t     *feature_tags  /* OUT */)
 {
+  if (feature_count && !feature_tags) *feature_count = 0;
+
   const OT::GSUBGPOS &g = get_gsubgpos_table (face, table_tag);
 
   return g.get_feature_tags (start_offset, feature_count, feature_tags);
@@ -664,9 +676,10 @@ hb_ot_layout_table_find_feature (hb_face_t    *face,
  * @table_tag: #HB_OT_TAG_GSUB or #HB_OT_TAG_GPOS
  * @script_index: The index of the requested script tag
  * @start_offset: offset of the first language tag to retrieve
- * @language_count: (inout) (nullable): Input = the maximum number of language tags to return;
+ * @language_count: (inout) (optional): Input = the maximum number of language tags to return;
  *                  Output = the actual number of language tags returned (may be zero)
- * @language_tags: (out) (array length=language_count) (nullable): Array of language tags found in the table
+ * @language_tags: (out caller-allocates) (array length=language_count) (optional): Array of language tags found in the table.
+ *                 May be `NULL` only if @language_count is `NULL` or zero.
  *
  * Fetches a list of language tags in the given face's GSUB or GPOS table, underneath
  * the specified script index. The list returned will begin at the offset provided.
@@ -684,6 +697,8 @@ hb_ot_layout_script_get_language_tags (hb_face_t    *face,
 				       unsigned int *language_count /* IN/OUT */,
 				       hb_tag_t     *language_tags  /* OUT */)
 {
+  if (language_count && !language_tags) *language_count = 0;
+
   const OT::Script &s = get_gsubgpos_table (face, table_tag).get_script (script_index);
 
   return s.get_lang_sys_tags (start_offset, language_count, language_tags);
@@ -891,10 +906,11 @@ hb_ot_layout_language_get_required_feature (hb_face_t    *face,
  * @table_tag: #HB_OT_TAG_GSUB or #HB_OT_TAG_GPOS
  * @script_index: The index of the requested script tag
  * @language_index: The index of the requested language tag
- * @start_offset: offset of the first feature tag to retrieve
- * @feature_count: (inout) (nullable): Input = the maximum number of feature tags to return;
- *                 Output: the actual number of feature tags returned (may be zero)
- * @feature_indexes: (out) (array length=feature_count) (nullable): The array of feature indexes found for the query
+ * @start_offset: offset of the first feature index to retrieve
+ * @feature_count: (inout) (optional): Input = the maximum number of feature indexes to return;
+ *                 Output = the actual number of feature indexes returned (may be zero)
+ * @feature_indexes: (out caller-allocates) (array length=feature_count) (optional): The array of feature indexes found for the query.
+ *                   May be `NULL` only if @feature_count is `NULL` or zero.
  *
  * Fetches a list of all features in the specified face's GSUB table
  * or GPOS table, underneath the specified script and language. The list
@@ -914,6 +930,8 @@ hb_ot_layout_language_get_feature_indexes (hb_face_t    *face,
 					   unsigned int *feature_count   /* IN/OUT */,
 					   unsigned int *feature_indexes /* OUT */)
 {
+  if (feature_count && !feature_indexes) *feature_count = 0;
+
   const OT::GSUBGPOS &g = get_gsubgpos_table (face, table_tag);
   const OT::LangSys &l = g.get_script (script_index).get_lang_sys (language_index);
 
@@ -928,9 +946,10 @@ hb_ot_layout_language_get_feature_indexes (hb_face_t    *face,
  * @script_index: The index of the requested script tag
  * @language_index: The index of the requested language tag
  * @start_offset: offset of the first feature tag to retrieve
- * @feature_count: (inout) (nullable): Input = the maximum number of feature tags to return;
+ * @feature_count: (inout) (optional): Input = the maximum number of feature tags to return;
  *                 Output = the actual number of feature tags returned (may be zero)
- * @feature_tags: (out) (array length=feature_count) (nullable): The array of #hb_tag_t feature tags found for the query
+ * @feature_tags: (out caller-allocates) (array length=feature_count) (optional): The array of #hb_tag_t feature tags found for the query.
+ *                May be `NULL` only if @feature_count is `NULL` or zero.
  *
  * Fetches a list of all features in the specified face's GSUB table
  * or GPOS table, underneath the specified script and language. The list
@@ -950,6 +969,8 @@ hb_ot_layout_language_get_feature_tags (hb_face_t    *face,
 					unsigned int *feature_count /* IN/OUT */,
 					hb_tag_t     *feature_tags  /* OUT */)
 {
+  if (feature_count && !feature_tags) *feature_count = 0;
+
   const OT::GSUBGPOS &g = get_gsubgpos_table (face, table_tag);
   const OT::LangSys &l = g.get_script (script_index).get_lang_sys (language_index);
 
@@ -1016,9 +1037,10 @@ hb_ot_layout_language_find_feature (hb_face_t    *face,
  * @table_tag: #HB_OT_TAG_GSUB or #HB_OT_TAG_GPOS
  * @feature_index: The index of the requested feature
  * @start_offset: offset of the first lookup to retrieve
- * @lookup_count: (inout) (nullable): Input = the maximum number of lookups to return;
+ * @lookup_count: (inout) (optional): Input = the maximum number of lookups to return;
  *                Output = the actual number of lookups returned (may be zero)
- * @lookup_indexes: (out) (array length=lookup_count) (nullable): The array of lookup indexes found for the query
+ * @lookup_indexes: (out caller-allocates) (array length=lookup_count) (optional): The array of lookup indexes found for the query.
+ *                  May be `NULL` only if @lookup_count is `NULL` or zero.
  *
  * Fetches a list of all lookups enumerated for the specified feature, in
  * the specified face's GSUB table or GPOS table. The list returned will
@@ -1036,6 +1058,8 @@ hb_ot_layout_feature_get_lookups (hb_face_t    *face,
 				  unsigned int *lookup_count   /* IN/OUT */,
 				  unsigned int *lookup_indexes /* OUT */)
 {
+  if (lookup_count && !lookup_indexes) *lookup_count = 0;
+
   return hb_ot_layout_feature_with_variations_get_lookups (face,
 							   table_tag,
 							   feature_index,
@@ -1487,9 +1511,10 @@ hb_ot_layout_table_find_feature_variations (hb_face_t    *face,
  * @feature_index: The index of the feature to query
  * @variations_index: The index of the feature variation to query
  * @start_offset: offset of the first lookup to retrieve
- * @lookup_count: (inout) (nullable): Input = the maximum number of lookups to return;
+ * @lookup_count: (inout) (optional): Input = the maximum number of lookups to return;
  *                Output = the actual number of lookups returned (may be zero)
- * @lookup_indexes: (out) (array length=lookup_count) (nullable): The array of lookups found for the query
+ * @lookup_indexes: (out caller-allocates) (array length=lookup_count) (optional): The array of lookups found for the query.
+ *                  May be `NULL` only if @lookup_count is `NULL` or zero.
  *
  * Fetches a list of all lookups enumerated for the specified feature, in
  * the specified face's GSUB table or GPOS table, enabled at the specified
@@ -1509,6 +1534,8 @@ hb_ot_layout_feature_with_variations_get_lookups (hb_face_t    *face,
 						  unsigned int *lookup_count /* IN/OUT */,
 						  unsigned int *lookup_indexes /* OUT */)
 {
+  if (lookup_count && !lookup_indexes) *lookup_count = 0;
+
   static_assert ((OT::FeatureVariations::NOT_FOUND_INDEX == HB_OT_LAYOUT_NO_VARIATIONS_INDEX), "");
   const OT::GSUBGPOS &g = get_gsubgpos_table (face, table_tag);
 
@@ -1906,11 +1933,12 @@ hb_ot_layout_feature_get_name_ids (hb_face_t       *face,
  * @table_tag: table tag to query, "GSUB" or "GPOS".
  * @feature_index: index of feature to query.
  * @start_offset: offset of the first character to retrieve
- * @char_count: (inout) (nullable): Input = the maximum number of characters to return;
+ * @char_count: (inout) (optional): Input = the maximum number of characters to return;
  *              Output = the actual number of characters returned (may be zero)
- * @characters: (out caller-allocates) (array length=char_count) (nullable): A buffer pointer.
+ * @characters: (out caller-allocates) (array length=char_count) (optional): A buffer pointer.
  *              The Unicode codepoints of the characters for which this feature provides
  *               glyph variants.
+ *              May be `NULL` only if @char_count is `NULL` or zero.
  *
  * Fetches a list of the characters defined as having a variant under the specified
  * "Character Variant" ("cvXX") feature tag.
@@ -1927,6 +1955,8 @@ hb_ot_layout_feature_get_characters (hb_face_t      *face,
 				     unsigned int   *char_count, /* IN/OUT.  May be NULL */
 				     hb_codepoint_t *characters  /* OUT.     May be NULL */)
 {
+  if (char_count && !characters) *char_count = 0;
+
   const OT::GSUBGPOS &g = get_gsubgpos_table (face, table_tag);
   return g.get_feature (feature_index)
 	  .get_feature_params ()
@@ -2713,10 +2743,11 @@ struct hb_get_glyph_alternates_dispatch_t :
  * @lookup_index: index of the feature lookup to query.
  * @glyph: a glyph id.
  * @start_offset: starting offset.
- * @alternate_count: (inout) (nullable): Input = the maximum number of alternate glyphs to return;
+ * @alternate_count: (inout) (optional): Input = the maximum number of alternate glyphs to return;
  *                   Output = the actual number of alternate glyphs returned (may be zero).
- * @alternate_glyphs: (out caller-allocates) (array length=alternate_count) (nullable): A glyphs buffer.
+ * @alternate_glyphs: (out caller-allocates) (array length=alternate_count) (optional): A glyphs buffer.
  *                    Alternate glyphs associated with the glyph id.
+ *                    May be `NULL` only if @alternate_count is `NULL` or zero.
  *
  * Fetches alternates of a glyph from a given GSUB lookup index. Note that for one-to-one GSUB
  * glyph substitutions, this function fetches the substituted glyph.
@@ -2733,6 +2764,8 @@ hb_ot_layout_lookup_get_glyph_alternates (hb_face_t      *face,
 					  unsigned       *alternate_count  /* IN/OUT.  May be NULL. */,
 					  hb_codepoint_t *alternate_glyphs /* OUT.     May be NULL. */)
 {
+  if (alternate_count && !alternate_glyphs) *alternate_count = 0;
+
   hb_get_glyph_alternates_dispatch_t c;
   const OT::SubstLookup &lookup = face->table.GSUB->table->get_lookup (lookup_index);
   auto ret = lookup.dispatch (&c, glyph, start_offset, alternate_count, alternate_glyphs);
@@ -2871,10 +2904,11 @@ hb_ot_layout_lookup_get_optical_bound (hb_font_t      *font,
  * @script: the script to get extender glyphs for.
  * @language: (nullable): the language, currently unused.
  * @start_offset: offset of the first extender glyph to retrieve
- * @glyphs_count: (inout) (nullable): Input = the maximum number of extender glyphs to return;
+ * @glyphs_count: (inout) (optional): Input = the maximum number of extender glyphs to return;
  *                Output = the actual number of extender glyphs returned (may be zero).
- * @glyphs: (out caller-allocates) (array length=glyphs_count) (nullable): A glyphs buffer.
+ * @glyphs: (out caller-allocates) (array length=glyphs_count) (optional): A glyphs buffer.
  *          Extender glyphs associated with the script tag.
+ *          May be `NULL` only if @glyphs_count is `NULL` or zero.
  *
  * Fetches extender glyphs for a given script and language. Extender glyphs
  * are used in certain scripts to extend the length of a word for
@@ -2896,6 +2930,8 @@ hb_ot_layout_get_extender_glyphs (hb_face_t      *face,
 				  unsigned       *glyphs_count /* IN/OUT.  May be NULL */,
 				  hb_codepoint_t *glyphs       /* OUT.     May be NULL */)
 {
+  if (glyphs_count && !glyphs) *glyphs_count = 0;
+
   hb_tag_t script_tag, language_tag;
   choose_layout_tags (script, language, &script_tag, &language_tag);
   // Extender glyphs are per-script in the JSTF table.

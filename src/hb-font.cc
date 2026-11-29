@@ -844,7 +844,8 @@ static const hb_font_funcs_t _hb_font_funcs_default = {
  *
  * Creates a new #hb_font_funcs_t structure of font functions.
  *
- * Return value: (transfer full): The font-functions structure
+ * Return value: (transfer full): The font-functions structure, or
+ * hb_font_funcs_get_empty() on allocation failure.
  *
  * Since: 0.9.2
  **/
@@ -1638,6 +1639,11 @@ hb_font_draw_glyph_or_fail (hb_font_t *font,
 			    hb_codepoint_t glyph,
 			    hb_draw_funcs_t *dfuncs, void *draw_data)
 {
+#ifndef HB_NO_DRAW
+  /* Whatever draws the glyph is owed draw functions.  Hand it the empty
+   * ones, which draw nothing, for none. */
+  if (unlikely (!dfuncs)) dfuncs = hb_draw_funcs_get_empty ();
+#endif
   return font->draw_glyph_or_fail (glyph, dfuncs, draw_data);
 }
 
@@ -1678,6 +1684,11 @@ hb_font_paint_glyph_or_fail (hb_font_t *font,
 			     unsigned int palette_index,
 			     hb_color_t foreground)
 {
+#ifndef HB_NO_PAINT
+  /* Whatever paints the glyph is owed paint functions.  Hand it the
+   * empty ones, which paint nothing, for none. */
+  if (unlikely (!pfuncs)) pfuncs = hb_paint_funcs_get_empty ();
+#endif
   return font->paint_glyph_or_fail (glyph, pfuncs, paint_data, palette_index, foreground);
 }
 
@@ -1755,6 +1766,10 @@ hb_font_paint_glyph (hb_font_t *font,
                      unsigned int palette_index,
                      hb_color_t foreground)
 {
+#ifndef HB_NO_PAINT
+  /* As in hb_font_paint_glyph_or_fail(). */
+  if (unlikely (!pfuncs)) pfuncs = hb_paint_funcs_get_empty ();
+#endif
   font->paint_glyph (glyph, pfuncs, paint_data, palette_index, foreground);
 }
 
@@ -2151,7 +2166,8 @@ _hb_font_init_variations (hb_font_t *font HB_UNUSED, hb_face_t *face HB_UNUSED)
  * specifying which named-instance to load by default when creating the
  * face.</note>
  *
- * Return value: (transfer full): The new font object
+ * Return value: (transfer full): The new font object, or hb_font_get_empty()
+ * if the font object cannot be allocated.
  *
  * Since: 0.9.2
  **/
@@ -2212,7 +2228,8 @@ _hb_font_adopt_var_coords (hb_font_t *font,
  * Constructs a sub-font font object from the specified @parent font,
  * replicating the parent's properties.
  *
- * Return value: (transfer full): The new sub-font font object
+ * Return value: (transfer full): The new sub-font, or hb_font_get_empty()
+ * if the font object cannot be allocated.
  *
  * Since: 0.9.2
  **/
@@ -3492,12 +3509,16 @@ hb_font_get_variation_glyph_trampoline (hb_font_t      *font,
 /**
  * hb_font_funcs_set_glyph_func:
  * @ffuncs: The font-functions structure
- * @func: (closure user_data) (destroy destroy) (scope notified): callback function
+ * @func: (nullable) (closure user_data) (destroy destroy) (scope notified): callback function
  * @user_data: data to pass to @func
  * @destroy: (nullable): function to call when @user_data is not needed anymore
  *
  * Deprecated.  Use hb_font_funcs_set_nominal_glyph_func() and
  * hb_font_funcs_set_variation_glyph_func() instead.
+ *
+ * If @func is `NULL`, the default implementations of both are restored,
+ * which defer to the parent font.  @destroy is then called on @user_data
+ * right away.
  *
  * Since: 0.9.2
  * Deprecated: 1.2.3
@@ -3508,6 +3529,16 @@ hb_font_funcs_set_glyph_func (hb_font_funcs_t          *ffuncs,
 			      void                     *user_data,
 			      hb_destroy_func_t         destroy /* May be NULL. */)
 {
+  if (!func)
+  {
+    /* A trampoline around no callback would call through it.  Clear the
+     * two callbacks this sets instead, as their own setters do for a
+     * null callback; the second releases user_data. */
+    hb_font_funcs_set_variation_glyph_func (ffuncs, nullptr, nullptr, nullptr);
+    hb_font_funcs_set_nominal_glyph_func (ffuncs, nullptr, user_data, destroy);
+    return;
+  }
+
   if (hb_object_is_immutable (ffuncs))
   {
     if (destroy)
@@ -3576,6 +3607,15 @@ _hb_font_funcs_set_draw_glyph_func (hb_font_funcs_t           *ffuncs,
 				    void                      *user_data,
 				    hb_destroy_func_t          destroy /* May be NULL. */)
 {
+  if (!func)
+  {
+    /* A trampoline around no callback would call through it.  Clear the
+     * callback this sets instead, as its own setter does for a null
+     * callback, which also releases user_data. */
+    hb_font_funcs_set_draw_glyph_or_fail_func (ffuncs, nullptr, user_data, destroy);
+    return;
+  }
+
   if (hb_object_is_immutable (ffuncs))
   {
     if (destroy)
@@ -3650,6 +3690,15 @@ hb_font_funcs_set_paint_glyph_func (hb_font_funcs_t           *ffuncs,
 				    void                      *user_data,
 				    hb_destroy_func_t          destroy /* May be NULL. */)
 {
+  if (!func)
+  {
+    /* A trampoline around no callback would call through it.  Clear the
+     * callback this sets instead, as its own setter does for a null
+     * callback, which also releases user_data. */
+    hb_font_funcs_set_paint_glyph_or_fail_func (ffuncs, nullptr, user_data, destroy);
+    return;
+  }
+
   if (hb_object_is_immutable (ffuncs))
   {
     if (destroy)

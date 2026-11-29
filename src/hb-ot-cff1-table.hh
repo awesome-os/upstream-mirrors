@@ -1128,7 +1128,7 @@ struct cff1
       }
 
       if (is_predef_charset ())
-	charset = &Null (Charset);
+	charset = nullptr;
       else
       {
 	charset = &StructAtOffsetOrNull<Charset> (cff, topDict.CharsetOffset, sc, &num_charset_entries);
@@ -1148,14 +1148,14 @@ struct cff1
       }
       else
       {
-	fdArray = &Null (CFF1FDArray);
-	fdSelect = &Null (CFF1FDSelect);
+	fdArray = nullptr;
+	fdSelect = nullptr;
       }
 
-      encoding = &Null (Encoding);
+      encoding = nullptr;
       if (is_CID ())
       {
-	if (unlikely (charset == &Null (Charset)))   goto fail;
+	if (unlikely (!charset))   goto fail;
       }
       else
       {
@@ -1262,7 +1262,7 @@ struct cff1
       if (unlikely (sid == CFF_UNDEF_SID))
 	return 0;
 
-      if (charset != &Null (Charset))
+      if (charset)
       {
 	/* Charset::get_glyph() is a linear scan of the charset, and seac
 	 * charstrings look their components up on every load.  Build a
@@ -1352,7 +1352,7 @@ struct cff1
     {
       if (unlikely (glyph >= num_glyphs)) return CFF_UNDEF_CODE;
 
-      if (encoding != &Null (Encoding))
+      if (encoding)
 	return encoding->get_code (glyph);
       else
       {
@@ -1374,9 +1374,23 @@ struct cff1
       }
     }
 
+    hb_codepoint_t glyph_to_sid (hb_codepoint_t glyph,
+				 code_pair_t *cache = nullptr) const
+    {
+      if (cache && unlikely (cache->glyph != HB_CODEPOINT_INVALID &&
+			     glyph < cache->glyph && glyph < num_glyphs))
+      {
+	/* A backward lookup cannot use the cached charset range. */
+	if (const hb_codepoint_t *table = get_glyph_to_sid_table ())
+	  return table[glyph];
+      }
+
+      return lookup_sid (glyph, cache);
+    }
+
     glyph_to_sid_map_t *create_glyph_to_sid_map () const
     {
-      if (charset != &Null (Charset))
+      if (charset)
       {
 	auto *mapping = (glyph_to_sid_map_t *) hb_malloc (sizeof (glyph_to_sid_map_t));
 	if (unlikely (!mapping)) return nullptr;
@@ -1389,10 +1403,10 @@ struct cff1
 	return nullptr;
     }
 
-    hb_codepoint_t glyph_to_sid (hb_codepoint_t glyph,
-				 code_pair_t *cache = nullptr) const
+    hb_codepoint_t lookup_sid (hb_codepoint_t glyph,
+			       code_pair_t *cache) const
     {
-      if (charset != &Null (Charset))
+      if (charset)
 	return charset->get_sid (glyph, num_glyphs, cache);
       else
       {
@@ -1417,7 +1431,7 @@ struct cff1
 
     hb_codepoint_t sid_to_glyph (hb_codepoint_t sid) const
     {
-      if (charset != &Null (Charset))
+      if (charset)
 	return charset->get_glyph (sid, num_glyphs);
       else
       {
@@ -1445,6 +1459,9 @@ struct cff1
 
     public:
     hb_blob_t               *blob = nullptr;
+    /* encoding, charset, fdArray and fdSelect are nullptr when the font
+     * has none; not &Null(), whose address differs in each library that
+     * shares this accelerator through the face. */
     const Encoding	    *encoding = nullptr;
     const Charset	    *charset = nullptr;
     const CFF1NameIndex     *nameIndex = nullptr;
@@ -1542,7 +1559,7 @@ struct cff1
 	  {
 	    hb_codepoint_t	sid = glyph_to_sid (gid, &glyph_to_sid_cache);
 	    gname_t	gname;
-	    gname.sid = sid;
+	    gname.gid = gid;
 	    if (sid < cff1_std_strings_length)
 	      gname.name = cff1_std_strings (sid);
 	    else
@@ -1552,9 +1569,26 @@ struct cff1
 	    }
 	    if (unlikely (!gname.name.arrayZ))
 	      gname.name = hb_bytes_t ("", 0); /* To avoid nullptr. */
-	    names->push (gname);
+	    if (unlikely (!names->push_or_fail (gname)))
+	    {
+	      names->fini ();
+	      hb_free (names);
+	      return false;
+	    }
 	  }
-	  names->qsort ();
+	  /* Store the glyph, not the SID: mapping a SID back to its glyph
+	   * with Charset::get_glyph() is a linear scan of the charset on
+	   * every lookup.  Glyphs can share a name; keep the first glyph
+	   * of each, matching Charset::get_glyph(). */
+	  names->qsort ([] (const gname_t &a, const gname_t &b) {
+	    int ret = gname_t::cmp (&a, &b);
+	    return ret ? ret : (int) a.gid - (int) b.gid;
+	  });
+	  unsigned count = 0;
+	  for (unsigned i = 0; i < names->length; i++)
+	    if (!count || names->arrayZ[i].cmp (names->arrayZ[count - 1]))
+	      names->arrayZ[count++] = names->arrayZ[i];
+	  names->shrink (count);
 	}
 	if (unlikely (!glyph_names.cmpexch (nullptr, names)))
 	{
@@ -1570,9 +1604,7 @@ struct cff1
       gname_t key = { hb_bytes_t (name, len), 0 };
       const gname_t *gname = names ? names->bsearch (key) : nullptr;
       if (!gname) return false;
-      hb_codepoint_t gid = sid_to_glyph (gname->sid);
-      if (!gid && gname->sid) return false;
-      *glyph = gid;
+      *glyph = gname->gid;
       return true;
     }
 
@@ -1583,7 +1615,7 @@ struct cff1
     struct gname_t
     {
       hb_bytes_t	name;
-      uint16_t		sid;
+      hb_codepoint_t	gid;
 
       static int cmp (const void *a_, const void *b_)
       {

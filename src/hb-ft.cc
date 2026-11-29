@@ -1279,21 +1279,14 @@ _hb_ft_get_table_tags (const hb_face_t *face HB_UNUSED,
     return population;
   }
 
-  unsigned end_offset = start_offset + *table_count;
-  if (unlikely (end_offset < start_offset)) /* Overflow. */
-  {
-    *table_count = 0;
-    return population;
-  }
-  end_offset = hb_min (end_offset, (unsigned) population);
-
-  *table_count = end_offset - start_offset;
+  /* start_offset is below population here, so this cannot wrap. */
+  *table_count = hb_min (*table_count, (unsigned) population - start_offset);
   if (table_tags)
-    for (unsigned i = start_offset; i < end_offset; i++)
+    for (unsigned i = 0; i < *table_count; i++)
     {
       FT_ULong tag = 0, length;
-      FT_Sfnt_Table_Info (ft_face, i, &tag, &length);
-      table_tags[i - start_offset] = tag;
+      FT_Sfnt_Table_Info (ft_face, start_offset + i, &tag, &length);
+      table_tags[i] = tag;
     }
 
   return population;
@@ -1328,7 +1321,8 @@ _destroy_blob (void *p)
  * then it is the client program's responsibility to destroy @ft_face
  * after the #hb_face_t face object has been destroyed.
  *
- * Return value: (transfer full): the new #hb_face_t face object
+ * Return value: (transfer full): The HarfBuzz face, or hb_face_get_empty()
+ * if face creation fails.
  *
  * Since: 0.9.2
  **/
@@ -1390,7 +1384,8 @@ hb_ft_face_create (FT_Face           ft_face,
  *
  * Use this version unless you know you have good reasons not to.
  *
- * Return value: (transfer full): the new #hb_face_t face object
+ * Return value: (transfer full): The HarfBuzz face, or hb_face_get_empty()
+ * if face creation fails.
  *
  * Since: 0.9.38
  **/
@@ -1427,7 +1422,8 @@ hb_ft_face_finalize (void *arg)
  * However, client programs are still responsible for destroying
  * @ft_face after the last #hb_face_t face object has been destroyed.
  *
- * Return value: (transfer full): the new #hb_face_t face object
+ * Return value: (transfer full): The HarfBuzz face, or hb_face_get_empty()
+ * if face creation fails.
  *
  * Since: 0.9.2
  **/
@@ -1472,7 +1468,8 @@ hb_ft_face_create_cached (FT_Face ft_face)
  * and it is the client program's responsibility to ensure that @ft_face is
  * destroyed only after the #hb_font_t font object has been destroyed.
  *
- * Return value: (transfer full): the new #hb_font_t font object
+ * Return value: (transfer full): The HarfBuzz font, or hb_font_get_empty()
+ * if font creation fails.
  *
  * Since: 0.9.2
  **/
@@ -1612,7 +1609,8 @@ hb_ft_hb_font_changed (hb_font_t *font)
  *
  * Use this version unless you know you have good reasons not to.
  *
- * Return value: (transfer full): the new #hb_font_t font object
+ * Return value: (transfer full): The HarfBuzz font, or hb_font_get_empty()
+ * if font creation fails.
  *
  * Since: 0.9.38
  **/

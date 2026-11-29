@@ -116,20 +116,13 @@ _hb_cg_get_table_tags (const hb_face_t *face HB_UNUSED,
     return population;
   }
 
-  unsigned end_offset = start_offset + *table_count;
-  if (unlikely (end_offset < start_offset))
-  {
-    *table_count = 0;
-    return population;
-  }
-  end_offset = hb_min (end_offset, (unsigned) population);
-
-  *table_count = end_offset - start_offset;
+  /* start_offset is below population here, so this cannot wrap. */
+  *table_count = hb_min (*table_count, (unsigned) population - start_offset);
   if (table_tags)
-    for (unsigned i = start_offset; i < end_offset; i++)
+    for (unsigned i = 0; i < *table_count; i++)
     {
-      CTFontTableTag tag = (CTFontTableTag)(uintptr_t) CFArrayGetValueAtIndex (arr, i);
-      table_tags[i - start_offset] = tag;
+      CTFontTableTag tag = (CTFontTableTag)(uintptr_t) CFArrayGetValueAtIndex (arr, start_offset + i);
+      table_tags[i] = tag;
     }
 
   return population;
@@ -446,7 +439,8 @@ create_ct_font (CGFontRef cg_font, CGFloat font_size)
  * Creates an #hb_face_t face object from the specified
  * CGFontRef.
  *
- * Return value: (transfer full): The new face object
+ * Return value: (transfer full): The new face object, or hb_face_get_empty()
+ * if @cg_font is `NULL` or the face cannot be allocated.
  *
  * Since: 0.9.10
  */
@@ -594,7 +588,9 @@ hb_coretext_face_get_cg_font (hb_face_t *face)
  * instead (rarely needed), you can do so by calling
  * by hb_coretext_font_set_funcs().
  *
- * Return value: (transfer full): The new font object
+ * Return value: (transfer full): The new font object, or hb_font_get_empty()
+ * if @ct_font is `NULL`, its graphics font cannot be obtained, or the
+ * HarfBuzz font object cannot be allocated.
  *
  * Since: 1.7.2
  **/
