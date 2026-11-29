@@ -1599,11 +1599,60 @@ deflate_compute_precode_items(const u8 lens[], const unsigned num_lens,
 		/* len = the length being repeated */
 		len = lens[run_start];
 
-		/* Extend the run. */
-		run_end = run_start;
-		do {
+		/*
+		 * Most lengths don't start a run that is long enough for RLE,
+		 * i.e. 3 zero lengths or 4 nonzero lengths.  Check for the
+		 * minimum run length first, by loading the first 4 lengths as a
+		 * u32 and doing bitwise operations.  If the run is shorter than
+		 * the minimum, output the length right away.  This is faster
+		 * than extending the run first, since the many short runs make
+		 * the loops below hard to predict.
+		 */
+		if (UNALIGNED_ACCESS_IS_FAST && CPU_IS_LITTLE_ENDIAN() &&
+		    num_lens - run_start >= 4) {
+			machine_word_t rep, diff;
+			u32 diff32;
+
+			rep = (machine_word_t)0x0101010101010101 * len;
+			/*
+			 * This sets 'diff32' to a u32 that has nonzero values
+			 * in bytes that differ from len.
+			 */
+			diff32 = load_u32_unaligned(&lens[run_start]) ^ (u32)rep;
+
+			/*
+			 * Branchlessly ignore the 4th length if len == 0, since
+			 * RLE of 3 zeroes is allowed.
+			 */
+			diff32 &= 0x00FFFFFFU | -(u32)len;
+
+			if (diff32 != 0) {
+				/* Run is too short to use RLE. */
+				precode_freqs[len]++;
+				*itemptr++ = len;
+				run_start++;
+				continue;
+			}
+			/*
+			 * RLE will be possible.  Now, extend the run a word at
+			 * a time, starting from the 4th length.
+			 */
+			run_end = run_start + 3;
+			while (num_lens - run_end >= WORDBYTES) {
+				diff = load_word_unaligned(&lens[run_end]) ^ rep;
+				if (diff != 0) {
+					run_end += bsfw(diff) >> 3;
+					goto run_extended;
+				}
+				run_end += WORDBYTES;
+			}
+		} else {
+			run_end = run_start + 1;
+		}
+		/* Extend the run a byte at a time. */
+		while (run_end != num_lens && len == lens[run_end])
 			run_end++;
-		} while (run_end != num_lens && len == lens[run_end]);
+run_extended:
 
 		if (len == 0) {
 			/* Run of zeroes. */
@@ -1686,14 +1735,16 @@ deflate_precompute_huffman_header(struct libdeflate_compressor *c)
 	/*
 	 * If we're not using the full set of literal/length codeword lengths,
 	 * then temporarily move the offset codeword lengths over so that the
-	 * literal/length and offset codeword lengths are contiguous.
+	 * literal/length and offset codeword lengths are contiguous.  Move all
+	 * of them, including the zeroes past num_offset_syms, since a constant
+	 * size lets the compiler inline the memmove().
 	 */
 	STATIC_ASSERT(offsetof(struct deflate_lens, offset) ==
 		      DEFLATE_NUM_LITLEN_SYMS);
 	if (c->o.precode.num_litlen_syms != DEFLATE_NUM_LITLEN_SYMS) {
 		memmove((u8 *)&c->codes.lens + c->o.precode.num_litlen_syms,
 			(u8 *)&c->codes.lens + DEFLATE_NUM_LITLEN_SYMS,
-			c->o.precode.num_offset_syms);
+			DEFLATE_NUM_OFFSET_SYMS);
 	}
 
 	/*
@@ -1725,7 +1776,7 @@ deflate_precompute_huffman_header(struct libdeflate_compressor *c)
 	if (c->o.precode.num_litlen_syms != DEFLATE_NUM_LITLEN_SYMS) {
 		memmove((u8 *)&c->codes.lens + DEFLATE_NUM_LITLEN_SYMS,
 			(u8 *)&c->codes.lens + c->o.precode.num_litlen_syms,
-			c->o.precode.num_offset_syms);
+			DEFLATE_NUM_OFFSET_SYMS);
 	}
 }
 
@@ -3090,7 +3141,7 @@ deflate_compute_true_cost(struct libdeflate_compressor *c)
 }
 
 /* Set the current cost model from the codeword lengths specified in @lens. */
-static void
+static NOINLINE void
 deflate_set_costs_from_codes(struct libdeflate_compressor *c,
 			     const struct deflate_lens *lens)
 {
@@ -4237,7 +4288,6 @@ libdeflate_alloc_compressor_ex(int compression_level,
 		break;
 #if SUPPORT_NEAR_OPTIMAL_PARSING
 	case 10:
-		deflate_init_near_optimal_compressor(c);
 		c->max_search_depth = 35;
 		c->nice_match_length = 75;
 		c->p.n.max_optim_passes = 2;
@@ -4246,7 +4296,6 @@ libdeflate_alloc_compressor_ex(int compression_level,
 		c->p.n.max_len_to_optimize_static_block = 0;
 		break;
 	case 11:
-		deflate_init_near_optimal_compressor(c);
 		c->max_search_depth = 100;
 		c->nice_match_length = 150;
 		c->p.n.max_optim_passes = 4;
@@ -4256,7 +4305,6 @@ libdeflate_alloc_compressor_ex(int compression_level,
 		break;
 	case 12:
 	default:
-		deflate_init_near_optimal_compressor(c);
 		c->max_search_depth = 300;
 		c->nice_match_length = DEFLATE_MAX_MATCH_LEN;
 		c->p.n.max_optim_passes = 10;
@@ -4267,6 +4315,10 @@ libdeflate_alloc_compressor_ex(int compression_level,
 #endif /* SUPPORT_NEAR_OPTIMAL_PARSING */
 	}
 
+#if SUPPORT_NEAR_OPTIMAL_PARSING
+	if (compression_level >= 10)
+		deflate_init_near_optimal_compressor(c);
+#endif
 	deflate_init_static_codes(c);
 
 	return c;
