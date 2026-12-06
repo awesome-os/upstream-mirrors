@@ -37,6 +37,7 @@
 #include "hb-ot-layout-common.hh"
 #include "hb-ot-layout-gdef-table.hh"
 #include "hb-depend-data.hh"
+#include "hb-set-builder.hh"
 
 
 namespace OT {
@@ -102,6 +103,35 @@ struct hb_closure_context_t :
   bool spend_budget (unsigned int cost, unsigned int mult = 1)
   { return hb_budget_spend (budget, cost, mult); }
 
+  /* Appending set pages is cheap.  Batch scattered writes once the
+   * page map grows beyond what a 16-bit glyph space can occupy. */
+  void add_output (hb_codepoint_t g)
+  {
+    if (unlikely (g >= num_glyphs)) return;
+    if (likely (output->get_page_count () <= MAX_OUTPUT_PAGES_UNSORTED || g >= max_output))
+    {
+      max_output = hb_max (max_output, g);
+      output->add (g);
+      return;
+    }
+    if (unlikely (pending_output.length >= MAX_PENDING_OUTPUT))
+      sync_output ();
+    pending_output.push (g);
+  }
+  template <typename T>
+  void add_output (hb_array_t<const T> glyphs)
+  {
+    for (hb_codepoint_t g : glyphs)
+      add_output (g);
+  }
+
+  /* The glyphs added since the last flush(). */
+  const hb_set_t& get_output ()
+  {
+    sync_output ();
+    return *output;
+  }
+
   template <typename Base, typename Offsets>
   bool spend_coverages (const Base *base, const Offsets &coverages)
   {
@@ -151,6 +181,12 @@ struct hb_closure_context_t :
     if (parent_active_glyphs ().is_subset (*covered_glyph_set))
       return true;
 
+    /* The set kept for each lookup can be as large as the closure, while a
+     * lookup costs the font a few bytes.  Charge it for its pages: the
+     * memory it holds until the closure ends. */
+    if (unlikely (!spend_budget (HB_BUDGET_128, parent_active_glyphs ().get_page_count ())))
+      return true;
+
     covered_glyph_set->union_ (parent_active_glyphs ());
     return false;
   }
@@ -189,7 +225,6 @@ struct hb_closure_context_t :
 
   hb_face_t *face;
   hb_set_t *glyphs;
-  hb_set_t output[1];
   hb_vector_t<hb_set_t> active_glyphs_stack;
   recurse_func_t recurse_func = nullptr;
   unsigned int nesting_level_left;
@@ -202,6 +237,7 @@ struct hb_closure_context_t :
 			  face (face_),
 			  glyphs (glyphs_),
 			  nesting_level_left (nesting_level_left_),
+			  num_glyphs (hb_face_get_glyph_count (face_)),
 			  done_lookups_glyph_count (done_lookups_glyph_count_),
 			  done_lookups_glyph_set (done_lookups_glyph_set_)
   {}
@@ -212,14 +248,50 @@ struct hb_closure_context_t :
 
   void flush ()
   {
-    output->del_range (face->get_num_glyphs (), HB_SET_VALUE_INVALID);	/* Remove invalid glyphs. */
-    glyphs->union_ (*output);
+    sync_output ();
+    if (unlikely (output->in_error ()))
+      glyphs->err ();
+    else
+      glyphs->union_ (*output);
     output->clear ();
+    max_output = 0;
     active_glyphs_stack.pop ();
     active_glyphs_stack.reset ();
   }
 
   private:
+  void sync_output ()
+  {
+    if (unlikely (pending_output.in_error ()))
+    {
+      output->err ();
+      pending_output.reset ();
+    }
+    if (!pending_output) return;
+
+    /* Adding to an empty set in sorted order only ever appends pages,
+     * and a union merges the two page maps in one pass. */
+    hb_set_t sorted;
+    pending_output.qsort ([] (hb_codepoint_t a, hb_codepoint_t b) { return (a > b) - (a < b); });
+    sorted.add_sorted_array (pending_output.arrayZ, pending_output.length);
+    output->union_ (sorted);
+    if (unlikely (sorted.in_error ()))
+      output->err ();
+    pending_output.clear ();
+  }
+
+  /* With no more pages than this, which is what all 16-bit glyph ids
+   * make, adding a page to output in any place is cheap. */
+  static constexpr unsigned MAX_OUTPUT_PAGES_UNSORTED = 128;
+  /* Bounds the memory of pending_output, whatever a lookup visit lists.
+   * Large enough for the union in sync_output(), which is linear in the
+   * pages of output, at most 2^15 of them, to cost little per glyph. */
+  static constexpr unsigned MAX_PENDING_OUTPUT = 1u << 14;
+
+  const unsigned num_glyphs;
+  hb_codepoint_t max_output = 0;
+  hb_set_t output[1];
+  hb_vector_t<hb_codepoint_t> pending_output;
   hb_map_t *done_lookups_glyph_count;
   hb_hashmap_t<unsigned, hb::unique_ptr<hb_set_t>> *done_lookups_glyph_set;
   unsigned int lookup_count = 0;
@@ -456,11 +528,13 @@ struct hb_depend_context_t :
     glyph_set_type_t type = GLYPH_SET_CLASS;
   };
 
+  /* A lookup record enters its label only through its sequence index, so
+   * the records of a rule that name the same position share one entry. */
   struct context_set_cache_key_t
   {
     context_set_cache_key_t () = default;
     context_set_cache_key_t (const void *rule_,
-			     const void *record_,
+			     unsigned seq_index_,
 			     const void *data_,
 			     const void *backtrack_data_,
 			     const void *lookahead_data_,
@@ -468,15 +542,15 @@ struct hb_depend_context_t :
 			     unsigned value_,
 			     unsigned format_,
 			     bool is_chain_)
-      : rule (rule_), record (record_), data (data_),
+      : rule (rule_), data (data_),
 	backtrack_data (backtrack_data_), lookahead_data (lookahead_data_),
-	active_glyphs (active_glyphs_), value (value_), format (format_),
+	seq_index (seq_index_), active_glyphs (active_glyphs_), value (value_), format (format_),
 	is_chain (is_chain_) {}
 
     bool operator == (const context_set_cache_key_t &o) const
     {
       return rule == o.rule &&
-	     record == o.record &&
+	     seq_index == o.seq_index &&
 	     data == o.data &&
 	     backtrack_data == o.backtrack_data &&
 	     lookahead_data == o.lookahead_data &&
@@ -489,7 +563,7 @@ struct hb_depend_context_t :
     uint32_t hash () const
     {
       uint32_t current = hb_hash ((uintptr_t) rule);
-      current = current * 31 + hb_hash ((uintptr_t) record);
+      current = current * 31 + hb_hash (seq_index);
       current = current * 31 + hb_hash ((uintptr_t) data);
       current = current * 31 + hb_hash ((uintptr_t) backtrack_data);
       current = current * 31 + hb_hash ((uintptr_t) lookahead_data);
@@ -500,10 +574,10 @@ struct hb_depend_context_t :
     }
 
     const void *rule = nullptr;
-    const void *record = nullptr;
     const void *data = nullptr;
     const void *backtrack_data = nullptr;
     const void *lookahead_data = nullptr;
+    unsigned seq_index = 0;
     hb_codepoint_t active_glyphs = HB_CODEPOINT_INVALID;
     unsigned value = 0;
     unsigned format = 0;
@@ -688,7 +762,7 @@ struct hb_depend_context_t :
   }
 
   bool get_context_set_cache_key (const void *rule,
-				  const void *record,
+				  unsigned seq_index,
 				  const void *data,
 				  const void *backtrack_data,
 				  const void *lookahead_data,
@@ -700,7 +774,7 @@ struct hb_depend_context_t :
     hb_codepoint_t active_idx;
     if (!get_parent_active_glyphs_index (&active_idx))
       return false;
-    *key = context_set_cache_key_t (rule, record, data, backtrack_data,
+    *key = context_set_cache_key_t (rule, seq_index, data, backtrack_data,
 				    lookahead_data, active_idx, value, format,
 				    is_chain);
     return true;
@@ -1287,6 +1361,7 @@ struct hb_ot_apply_context_t :
 
   hb_direction_t direction;
   hb_mask_t lookup_mask = 1;
+  hb_mask_t feature_mask_starts = 0;
   unsigned int lookup_index = (unsigned) -1;
   unsigned int lookup_props = 0;
   unsigned int nesting_level_left = HB_MAX_NESTING_LEVEL;
@@ -1295,7 +1370,7 @@ struct hb_ot_apply_context_t :
   bool auto_zwnj = true;
   bool auto_zwj = true;
   bool per_syllable = false;
-  bool random = false;
+  uint8_t random_shift = 0xFF;
   unsigned new_syllables = (unsigned) -1;
 
   signed last_base = -1; // GPOS uses
@@ -1373,7 +1448,6 @@ struct hb_ot_apply_context_t :
   void set_auto_zwj (bool auto_zwj_, bool init = true) { auto_zwj = auto_zwj_; if (init) init_iters (); }
   void set_auto_zwnj (bool auto_zwnj_, bool init = true) { auto_zwnj = auto_zwnj_; if (init) init_iters (); }
   void set_per_syllable (bool per_syllable_, bool init = true) { per_syllable = per_syllable_; if (init) init_iters (); }
-  void set_random (bool random_) { random = random_; }
   void set_recurse_func (recurse_func_t func) { recurse_func = func; }
   void set_lookup_index (unsigned int lookup_index_) { lookup_index = lookup_index_; }
   void set_lookup_props (unsigned int lookup_props_)
@@ -1740,6 +1814,18 @@ typedef void (*intersected_glyphs_func_t) (const hb_set_t *glyphs, const void *d
 typedef void (*collect_glyphs_func_t) (hb_set_t *glyphs, unsigned value, const void *data);
 typedef bool (*match_func_t) (hb_glyph_info_t &info, unsigned value, const void *data);
 typedef unsigned (*get_value_func_t) (hb_glyph_info_t &info, const void *data);
+
+/* The lookup accelerator allocates one digest per offset, including null
+ * offsets, for every lookup subtable that reaches the array. */
+template <typename Digest>
+static bool check_lookup_cache_size (hb_sanitize_context_t *c, unsigned count)
+{
+#ifndef HB_NO_OT_LAYOUT_LOOKUP_CACHE
+  return count <= UINT_MAX / sizeof (Digest) && c->check_ops (count * sizeof (Digest));
+#else
+  return true;
+#endif
+}
 
 /* One word per RuleSet, summarizing the classes accepted at the first
  * input position after the current glyph.  Collisions only cause extra work. */
@@ -2552,9 +2638,8 @@ static inline void context_closure_recurse_lookups (hb_closure_context_t *c,
       /* A previous lookup at this position may have produced new glyphs.
        * Keep them visible without flushing the active context stack. */
       if (unlikely (!c->spend_budget (HB_BUDGET_1, c->glyphs->get_population ()) ||
-                    !c->spend_budget (HB_BUDGET_1 * 2, c->output->get_population ())))
+                    !c->spend_budget (HB_BUDGET_1 * 2, c->get_output ().get_population ())))
         return;
-      c->output->del_range (c->face->get_num_glyphs (), HB_SET_VALUE_INVALID);
     }
     hb_set_t *cur_active_glyphs = c->push_cur_active_glyphs ();
     if (unlikely (!cur_active_glyphs))
@@ -2563,7 +2648,7 @@ static inline void context_closure_recurse_lookups (hb_closure_context_t *c,
       *cur_active_glyphs = std::move (pos_glyphs);
     } else {
       *cur_active_glyphs = *c->glyphs;
-      cur_active_glyphs->union_ (*c->output);
+      cur_active_glyphs->union_ (c->get_output ());
     }
 
     if (unlikely (cur_active_glyphs->in_error ()))
@@ -2612,7 +2697,7 @@ context_depend_sets_are_cached (hb_depend_context_t *c,
     }
 
     hb_depend_context_t::context_set_cache_key_t key (
-      rule, &lookup_records[i], data, backtrack_data, lookahead_data,
+      rule, lookup_records[i].sequenceIndex, data, backtrack_data, lookahead_data,
       active_idx, value, context_format, is_chain);
     hb_codepoint_t *cached_context_set = nullptr;
     if (!c->context_set_cache.has (key, &cached_context_set))
@@ -2671,7 +2756,7 @@ static inline void context_depend_recurse_lookups (hb_depend_context_t *c,
       continue;
 
     hb_depend_context_t::context_set_cache_key_t context_cache_key;
-    if (unlikely (!c->get_context_set_cache_key (rule, &lookupRecord[i], data,
+    if (unlikely (!c->get_context_set_cache_key (rule, seqIndex, data,
 						 backtrack_data, lookahead_data, value,
 						 context_format, is_chain,
 						 &context_cache_key)))
@@ -2690,6 +2775,21 @@ static inline void context_depend_recurse_lookups (hb_depend_context_t *c,
 	c->depend_data->fail ();
 	return;
       }
+
+      /* Building a label walks all the requirements of the rule, whether or
+       * not that adds a set or an edge to the graph. */
+      if (unlikely (!c->depend_data->spend_budget (HB_BUDGET_4,
+						   1 + preliminary_context.get_population () +
+						   input_position_glyphs->length)))
+	return;
+      /* Each set among them is tested against the direct requirements,
+       * which walks the pages of both. */
+      auto charge_test = [&] (const hb_set_t &set)
+      {
+	return c->depend_data->spend_budget (HB_BUDGET_1,
+					     1 + set.get_page_count () +
+					     position_context.get_page_count ());
+      };
 
       /* Build position-specific context_set for this lookup. */
       position_context.clear ();  // Will hold direct glyphs
@@ -2722,6 +2822,7 @@ static inline void context_depend_recurse_lookups (hb_depend_context_t *c,
 	hb_codepoint_t set_idx = elem & 0x7FFFFFFF;
 	const hb_set_t *original_set = c->depend_data->get_set_from_index (set_idx);
 	if (unlikely (!original_set)) continue;
+	if (unlikely (!charge_test (*original_set))) return;
 
 	/* Dependency context sets are never inverted. */
 	if (!original_set->intersects (position_context)) {
@@ -2737,6 +2838,8 @@ static inline void context_depend_recurse_lookups (hb_depend_context_t *c,
       /* Process non-singleton input positions. */
       for (unsigned j = 0; j < input_position_glyphs->length; j++) {
 	if (j != seqIndex && (*input_position_glyphs)[j]->get_population () > 1) {
+	  if (unlikely (!charge_test (*(*input_position_glyphs)[j]))) return;
+
 	  /* Input-position sets are also never inverted. */
 	  if (!(*input_position_glyphs)[j]->intersects (position_context)) {
 	    /* No overlap with position_context - add full requirement */
@@ -4228,7 +4331,9 @@ struct ContextFormat2_5
   bool sanitize (hb_sanitize_context_t *c) const
   {
     TRACE_SANITIZE (this);
-    return_trace (coverage.sanitize (c, this) && classDef.sanitize (c, this) && ruleSet.sanitize (c, this));
+    return_trace (coverage.sanitize (c, this) && classDef.sanitize (c, this) && ruleSet.sanitize (c, this) &&
+		  hb_barrier () &&
+		  check_lookup_cache_size<hb_ot_layout_ruleset_digest_t> (c, ruleSet.len));
   }
 
   protected:
@@ -6022,7 +6127,9 @@ struct ChainContextFormat2_5
 		  backtrackClassDef.sanitize (c, this) &&
 		  inputClassDef.sanitize (c, this) &&
 		  lookaheadClassDef.sanitize (c, this) &&
-		  ruleSet.sanitize (c, this));
+		  ruleSet.sanitize (c, this) &&
+		  hb_barrier () &&
+		  check_lookup_cache_size<hb_ot_layout_ruleset_digest_t> (c, ruleSet.len));
   }
 
   protected:

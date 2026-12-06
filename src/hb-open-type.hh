@@ -255,7 +255,8 @@ struct HBFixed : Type
   typename Type::type to_int () const { return Type::v; }
   void set_int (typename Type::type i ) { Type::v = i; }
   float to_float (float offset = 0) const  { return ((int32_t) Type::v + offset) * mult; }
-  void set_float (float f) { Type::v = roundf (f / mult); }
+  /* Saturate: font-derived values can exceed what the field holds. */
+  void set_float (float f) { Type::v = hb_clamp_to<typename Type::type> (roundf (f / mult)); }
   public:
   DEFINE_SIZE_STATIC (Type::static_size);
 };
@@ -1323,6 +1324,12 @@ struct CFFIndex
                          unsigned min_off_size = 0)
   {
     TRACE_SERIALIZE (this);
+
+    /* Offsets are 1-based, so the last one is data_size + 1, which has to
+     * fit in 32 bits.  Items may share bytes, so their lengths can add up
+     * to this without the font being anywhere near as large. */
+    if (unlikely (data_size == UINT_MAX))
+      return_trace (c->check_success (false, HB_SERIALIZE_ERROR_INT_OVERFLOW));
 
     unsigned off_size = (hb_bit_storage (data_size + 1) + 7) / 8;
     off_size = hb_max(min_off_size, off_size);

@@ -157,6 +157,16 @@
 #define HB_CFF_MAX_OPS 200000
 #endif
 
+/* Private DICT operators that the accelerator of one CFF or CFF2 table
+ * records for the subsetter.  Any number of Font DICTs can name the same
+ * Private DICT, so the size of the table does not bound them.  The limit
+ * is one operator per byte of the table, which a table whose Font DICTs
+ * do not share their Private DICTs cannot exceed, but no less than this
+ * minimum; exceeding it fails the table. */
+#ifndef HB_CFF_MAX_PRIVATE_DICT_OPS_MIN
+#define HB_CFF_MAX_PRIVATE_DICT_OPS_MIN 16384
+#endif
+
 #ifndef HB_MAX_COMPOSITE_OPERATIONS_PER_GLYPH
 #define HB_MAX_COMPOSITE_OPERATIONS_PER_GLYPH 64
 #endif
@@ -230,6 +240,12 @@
 #define HB_RASTER_MAX_BUFFER_SIZE ((size_t) 1 << 30)
 #endif
 
+/* Combined backing storage of a paint context's group surfaces and clip
+ * masks, including caches. A larger explicit root surface can stand alone. */
+#ifndef HB_RASTER_MAX_PAINT_STORAGE
+#define HB_RASTER_MAX_PAINT_STORAGE ((uint64_t) 256 << 20)
+#endif
+
 /* Maximum surface dimension (pixels per side) when extents are derived
  * from font data (glyph extents, accumulated outline bounds, or the header
  * of an embedded PNG image about to be decoded).  Bounds
@@ -296,7 +312,8 @@ hb_budget_spend (int64_t &budget, unsigned int cost, unsigned int mult = 1)
 #define HB_BUDGET_SUBSET_GLYF ((int64_t) 1 << 33)
 #endif
 
-/* Coverage and ClassDef glyph walks while subsetting one layout table.
+/* Coverage and ClassDef glyph walks while subsetting one layout table, or
+ * while collecting the layout variation indices of one subset plan.
  * A glyph range costs a few bytes and any number of offsets can share it,
  * so neither the table size nor the sanitizer's budget bounds that work. */
 #ifndef HB_BUDGET_SUBSET_LAYOUT
@@ -385,8 +402,10 @@ hb_budget_spend (int64_t &budget, unsigned int cost, unsigned int mult = 1)
 /* One dependency graph build.  A few bytes of Coverage or ClassDef range
  * can name any number of glyphs, so the glyph sets built from them are
  * charged per page: for the work of expanding them, and for the memory
- * they hold once the graph keeps a copy.  Exceeding the budget fails the
- * build. */
+ * they hold once the graph keeps a copy.  A contextual rule can be shared
+ * by any number of glyphs or classes, so the label built for each input
+ * position it has lookup records for is charged per requirement of the
+ * rule.  Exceeding the budget fails the build. */
 #ifndef HB_BUDGET_DEPEND
 #define HB_BUDGET_DEPEND ((int64_t) 1 << 26)
 #endif
@@ -395,7 +414,9 @@ hb_budget_spend (int64_t &budget, unsigned int cost, unsigned int mult = 1)
  * rules) walked.  HB_MAX_LOOKUP_VISIT_COUNT bounds how many times lookups
  * are entered per round, not what one visit walks: through shared offsets
  * a subtable can walk many times the size of its table, and every glyph
- * the closure gains makes all lookups visitable again. */
+ * the closure gains makes all lookups visitable again.  The glyph set
+ * kept for each visited lookup is charged per page, for the memory it
+ * holds. */
 #ifndef HB_BUDGET_LAYOUT_CLOSURE
 #define HB_BUDGET_LAYOUT_CLOSURE ((int64_t) 1 << 28)
 #endif
@@ -405,7 +426,11 @@ hb_budget_spend (int64_t &budget, unsigned int cost, unsigned int mult = 1)
  * Limiting an axis splits every tuple that uses it into up to six, so
  * tuples multiply with each limited axis.  The copies are charged to a
  * budget that starts at MIN and earns FACTOR times each source tuple,
- * in tuple_delta_t::get_cost () units of roughly eight bytes. */
+ * in tuple_delta_t::get_cost () units of roughly eight bytes.
+ * A FeatureVariations condition value costs a dozen bytes and any number
+ * of them can name one VarStore row; what is left of the budget also pays
+ * for each walk over the regions and tuples of that row, and for each
+ * tuple copied when the condition needs a private row. */
 #ifndef HB_BUDGET_INSTANCER_FACTOR
 #define HB_BUDGET_INSTANCER_FACTOR 128
 #endif
@@ -421,6 +446,8 @@ hb_budget_spend (int64_t &budget, unsigned int cost, unsigned int mult = 1)
  * size of the font does not bound the product.  The budget is this many
  * points per byte of the table, but no less than the minimum; exceeding
  * it fails the table. */
+/* The same table-wide allowance also covers per-axis decoding, retained
+ * axis maps (including copies made by splitting), and compiled coordinates. */
 #ifndef HB_BUDGET_SUBSET_TUPLE_POINTS_FACTOR
 #define HB_BUDGET_SUBSET_TUPLE_POINTS_FACTOR 64
 #endif

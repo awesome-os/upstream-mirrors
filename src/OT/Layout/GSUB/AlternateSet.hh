@@ -29,7 +29,7 @@ struct AlternateSet
   void closure (hb_closure_context_t *c) const
   {
     if (unlikely (!c->spend_budget (HB_BUDGET_1, alternates.len))) return;
-    c->output->add_array (alternates.arrayZ, alternates.len);
+    c->add_output (alternates.as_array ());
   }
 
   void depend (hb_depend_context_t *c, hb_codepoint_t source) const
@@ -52,12 +52,24 @@ struct AlternateSet
     hb_mask_t glyph_mask = c->buffer->cur().mask;
     hb_mask_t lookup_mask = c->lookup_mask;
 
-    /* Note: This breaks badly if two features enabled this lookup together. */
+    /* Decode the first active feature field of a shared lookup. */
+    hb_mask_t value = lookup_mask & glyph_mask;
     unsigned int shift = hb_ctz (lookup_mask);
-    unsigned int alt_index = ((lookup_mask & glyph_mask) >> shift);
+    hb_mask_t starts = lookup_mask & c->feature_mask_starts;
+    while ((starts &= starts - 1))
+    {
+      unsigned int next = hb_ctz (starts);
+      hb_mask_t below = (1u << next) - 1;
+      if (value & below) {
+        value &= below;
+        break;
+      }
+      shift = next;
+    }
+    unsigned int alt_index = value >> shift;
 
     /* If alt_index is MAX_VALUE, randomize feature if it is the rand feature. */
-    if (alt_index == HB_OT_MAP_MAX_VALUE && c->random)
+    if (alt_index == HB_OT_MAP_MAX_VALUE && shift == c->random_shift)
     {
       /* Maybe we can do better than unsafe-to-break all; but since we are
        * changing random state, it would be hard to track that.  Good 'nough. */

@@ -215,10 +215,18 @@ struct hb_collect_variation_indices_context_t :
   return_t dispatch (const T &obj) { obj.collect_variation_indices (this); return hb_empty_t (); }
   static return_t default_return_value () { return hb_empty_t (); }
 
+  /* Charge COUNT units of work that the size of the source table does
+   * not bound.  Once the budget is exhausted the collected set is
+   * incomplete, and the subset plan fails. */
+  bool check_ops (unsigned count)
+  { return hb_budget_spend (budget_remaining, count); }
+
   hb_set_t *layout_variation_indices;
   const hb_set_t *glyph_set;
   const hb_map_t *gpos_lookups;
   hb_hashmap_t<uintptr_t, hb_pair_t<unsigned, int>> *condition_values = nullptr;
+  /* Shared by all the tables of one subset plan; see check_ops (). */
+  int64_t budget_remaining = HB_BUDGET_SUBSET_LAYOUT;
 
   hb_collect_variation_indices_context_t (hb_set_t *layout_variation_indices_,
 					  const hb_set_t *glyph_set_,
@@ -1035,7 +1043,11 @@ struct LangSys
     return_trace (c->embed (*this));
   }
 
-  bool compare (const LangSys& o, const hb_map_t *feature_index_map) const
+  /* o_features: the retained features of o, already mapped through
+   * feature_index_map. */
+  bool compare (const LangSys& o,
+		hb_array_t<const unsigned> o_features,
+		const hb_map_t *feature_index_map) const
   {
     if (reqFeatureIndex != o.reqFeatureIndex)
       return false;
@@ -1046,11 +1058,7 @@ struct LangSys
     | hb_map (feature_index_map)
     ;
 
-    auto o_iter =
-    + hb_iter (o.featureIndex)
-    | hb_filter (feature_index_map)
-    | hb_map (feature_index_map)
-    ;
+    auto o_iter = hb_iter (o_features);
 
     for (; iter && o_iter; iter++, o_iter++)
     {
@@ -1157,15 +1165,25 @@ struct Script
     {
       //only collect features from non-redundant langsys
       const LangSys& d = get_default_lang_sys ();
-      if (c->visitLangsys (d.get_feature_count ())) {
-        d.collect_features (c);
-      }
+      /* Map the retained features of the default langsys once, instead of
+       * in every compare() below: visitLangsys() only charges for the
+       * features of the langsys being compared against it. */
+      if (!c->visitLangsys (d.get_feature_count ())) return;
+      d.collect_features (c);
+
+      hb_vector_t<unsigned> d_features;
+      + hb_iter (d.featureIndex)
+      | hb_filter (c->duplicate_feature_map)
+      | hb_map (c->duplicate_feature_map)
+      | hb_sink (d_features)
+      ;
 
       for (auto _ : + hb_enumerate (langSys))
       {
         const LangSys& l = this+_.second.offset;
-        if (!c->visitLangsys (l.get_feature_count ())) continue;
-        if (l.compare (d, c->duplicate_feature_map)) continue;
+        if (!c->visitLangsys (l.get_feature_count ())) break;
+        if (likely (!d_features.in_error ()) &&
+            l.compare (d, d_features.as_array (), c->duplicate_feature_map)) continue;
 
         l.collect_features (c);
         c->script_langsys_map->get (script_index)->add (_.first);
@@ -2697,7 +2715,7 @@ struct hb_scalar_cache_t
 {
   private:
   static constexpr unsigned STATIC_LENGTH = 128;
-  static constexpr float INVALID = NAN;
+  static constexpr float INVALID = std::numeric_limits<float>::quiet_NaN ();
 
   public:
   hb_scalar_cache_t () {}
@@ -4893,7 +4911,8 @@ struct Condition
     return_trace (c->end_recursion (this->dispatch (c)));
   }
 
-  bool collect_var_indices (hb_set_t *var_indices,
+  template <typename Set>
+  bool collect_var_indices (Set *var_indices,
 			    unsigned depth = HB_MAX_NESTING_LEVEL,
                             hb_hashmap_t<uintptr_t, hb_pair_t<unsigned, int>> *condition_values = nullptr,
 			    int64_t *budget = nullptr /* IN/OUT */) const;
@@ -4974,8 +4993,9 @@ struct ConditionList
   DEFINE_SIZE_ARRAY (4, conditions);
 };
 
+template <typename Set>
 inline bool
-Condition::collect_var_indices (hb_set_t *var_indices, unsigned depth,
+Condition::collect_var_indices (Set *var_indices, unsigned depth,
                                hb_hashmap_t<uintptr_t, hb_pair_t<unsigned, int>> *condition_values,
 			       int64_t *budget) const
 {
@@ -5672,6 +5692,7 @@ struct FeatureTableSubstitution
         if (!l->feature_idx_tag_map->has (feature_index, &p))
           return_trace (false);
         auto *o = out->substitutions.serialize_append (c->serializer);
+        if (unlikely (!o)) return_trace (false);
         if (!o->serialize (l, feature_index,
                            reinterpret_cast<const Feature*> (p->first),
                            reinterpret_cast<const Tag*> (p->second)))

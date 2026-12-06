@@ -31,7 +31,7 @@
 #include "hb-ot-shaper-arabic-pua.hh"
 #include "hb-open-type.hh"
 #include "hb-ot-dual.hh"
-#include "hb-set.hh"
+#include "hb-set-builder.hh"
 #include "hb-cache.hh"
 
 /*
@@ -894,26 +894,37 @@ struct CmapSubtableLongSegmented
 
   void collect_unicodes (hb_set_t *out, unsigned int num_glyphs) const
   {
+    hb_codepoint_t next = 0;
     for (unsigned int i = 0; i < this->groups.len; i++)
     {
       hb_codepoint_t start = this->groups[i].startCharCode;
       hb_codepoint_t end = hb_min ((hb_codepoint_t) this->groups[i].endCharCode,
 				   (hb_codepoint_t) HB_UNICODE_MAX);
+      if (unlikely (start > end)) continue;
       hb_codepoint_t gid = this->groups[i].glyphID;
       if (!gid)
       {
 	/* Intention is: if (hb_is_same (T, CmapSubtableFormat13)) continue; */
-	if (! T::group_get_glyph (this->groups[i], end)) continue;
+	if (!T::increment) continue;
 	start++;
 	gid++;
+	if (unlikely (start > end)) continue;
       }
       if (unlikely ((unsigned int) gid >= num_glyphs)) continue;
       /* Format 13 maps a whole group to one glyph; only clamp groups whose
        * glyph ids increase, keeping the last one below num_glyphs. */
-      if (T::increment && unlikely ((unsigned int) (gid + end - start) >= num_glyphs))
-	end = start + (hb_codepoint_t) num_glyphs - gid - 1;
+      if (T::increment && unlikely (end - start >= num_glyphs - gid))
+	end = start + (num_glyphs - gid - 1);
 
-      out->add_range (start, hb_min (end, 0x10FFFFu));
+      /* Groups must be sorted and disjoint; never walk a codepoint twice,
+       * so that overlapping groups cannot multiply add_range() work. */
+      start = hb_max (start, next);
+      if (unlikely (start > end)) continue;
+
+      out->add_range (start, end);
+      next = end + 1;
+      if (unlikely (next > HB_UNICODE_MAX))
+	break;
     }
   }
 
@@ -1231,8 +1242,10 @@ struct NonDefaultUVS : SortedArray32Of<UVSMapping<Types>>
 
   void collect_unicodes (hb_set_t *out) const
   {
+    hb_set_builder_t<> values (*out);
     for (const auto& a : this->as_array ())
-      out->add (a.unicodeValue);
+      values.add (a.unicodeValue);
+    values.flush ();
   }
 
   void collect_mapping (hb_set_t *unicodes, /* OUT */
@@ -2715,6 +2728,7 @@ struct cmap_accelerator_t
       return;
     }
 
+    hb_set_builder_t<> glyphs (*glyphset);
     hb_set_t variation_selectors;
     collect_variation_selectors (&variation_selectors);
     for (hb_codepoint_t variation_selector : variation_selectors)
@@ -2737,9 +2751,10 @@ struct cmap_accelerator_t
 
 	hb_codepoint_t glyph;
 	if (get_variation_glyph (unicode, variation_selector, &glyph))
-	  glyphset->add (glyph);
+	  glyphs.add (glyph);
       }
     }
+    glyphs.flush ();
   }
 
   cmap::accelerator_t dmap;

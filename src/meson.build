@@ -257,6 +257,7 @@ hb_base_sources = files(
   'hb-set-digest.hh',
   'hb-set.cc',
   'hb-set.hh',
+  'hb-set-builder.hh',
   'hb-shape-plan.cc',
   'hb-shape-plan.hh',
   'hb-shape.cc',
@@ -1004,6 +1005,7 @@ if get_option('tests').enabled()
     'test-bimap': ['test-bimap.cc', 'hb-static.cc'],
     'test-bit-vector': ['test-bit-vector.cc', 'hb-static.cc'],
     'test-buffer': ['test-buffer.cc', 'hb-static.cc'],
+    'test-gsub-closure': ['test-gsub-closure.cc', 'hb-static.cc'],
     'test-gdef-cache': ['test-gdef-cache.cc', 'hb-static.cc'],
     'test-cache': ['test-cache.cc'],
     'test-cff': ['test-cff.cc', 'hb-static.cc'],
@@ -1263,6 +1265,16 @@ configure_file(input: 'harfbuzz-config.cmake.in',
   configuration: cmake_config,
   install_dir: cmake_config_dir,
 )
+
+cmake_version_config = configuration_data()
+cmake_version_config.set('HB_VERSION', meson.project_version())
+cmake_version_config.set('HB_SIZEOF_VOID_P', cpp.sizeof('void *'))
+cmake_version_file = configure_file(input: 'harfbuzz-config-version.cmake.in',
+  output: 'harfbuzz-config-version.cmake',
+  configuration: cmake_version_config,
+  install_dir: cmake_config_dir,
+)
+cmake_version_path = meson.current_build_dir() / fs.name(cmake_version_file)
 
 gobject_enums_c = []
 gobject_enums_h = []

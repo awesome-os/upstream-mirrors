@@ -134,6 +134,7 @@ hb_ot_map_builder_t::add_lookups (hb_ot_map_t  &m,
 
   table_lookup_count = hb_ot_layout_table_get_lookup_count (face, table_tags[table_index]);
 
+  unsigned int random_shift = random ? hb_ctz (mask) : 0xFF;
   hb_set_t varied_lookups;
   if (key.get_lookup_variations (face, table_index, feature_index, &varied_lookups))
   {
@@ -151,7 +152,7 @@ hb_ot_map_builder_t::add_lookups (hb_ot_map_t  &m,
       lookup->index = lookup_index;
       lookup->auto_zwnj = auto_zwnj;
       lookup->auto_zwj = auto_zwj;
-      lookup->random = random;
+      lookup->random_shift = random_shift;
       lookup->per_syllable = per_syllable;
       lookup->feature_tag = feature_tag;
     }
@@ -174,7 +175,7 @@ hb_ot_map_builder_t::add_lookups (hb_ot_map_t  &m,
     lookup->index = lookup_index;
     lookup->auto_zwnj = auto_zwnj;
     lookup->auto_zwj = auto_zwj;
-    lookup->random = random;
+    lookup->random_shift = random_shift;
     lookup->per_syllable = per_syllable;
     lookup->feature_tag = feature_tag;
   }
@@ -198,6 +199,7 @@ hb_ot_map_builder_t::compile (hb_ot_map_t                  &m,
   unsigned int global_bit_mask = 1u << global_bit_shift;
 
   m.global_mask = global_bit_mask;
+  m.feature_mask_starts = global_bit_mask;
 
   unsigned int required_feature_index[2];
   hb_tag_t required_feature_tag[2];
@@ -266,6 +268,11 @@ hb_ot_map_builder_t::compile (hb_ot_map_t                  &m,
   {
     const feature_info_t *info = &feature_infos[i];
 
+    /* Required lookups keep their stage even when the optional mask is disabled. */
+    for (unsigned table_index = 0; table_index < 2; table_index++)
+      if (required_feature_tag[table_index] == info->tag)
+        required_feature_stage[table_index] = info->stage[table_index];
+
     unsigned int bits_needed;
 
     if ((info->flags & F_GLOBAL) && info->max_value == 1)
@@ -282,9 +289,6 @@ hb_ot_map_builder_t::compile (hb_ot_map_t                  &m,
     unsigned int feature_index[2];
     for (unsigned int table_index = 0; table_index < 2; table_index++)
     {
-      if (required_feature_tag[table_index] == info->tag)
-	required_feature_stage[table_index] = info->stage[table_index];
-
       hb_codepoint_t *index;
       if (feature_indices[table_index].has (info->tag, &index))
       {
@@ -325,12 +329,12 @@ hb_ot_map_builder_t::compile (hb_ot_map_t                  &m,
       map->mask = global_bit_mask;
     } else {
       map->shift = next_bit;
+      m.feature_mask_starts |= 1u << next_bit;
       map->mask = (1u << (next_bit + bits_needed)) - (1u << next_bit);
       next_bit += bits_needed;
       m.global_mask |= (info->default_value << map->shift) & map->mask;
     }
     map->_1_mask = (1u << map->shift) & map->mask;
-    map->needs_fallback = !found;
     map->is_global = !!(info->flags & F_GLOBAL);
   }
   //feature_infos.shrink (0); /* Done with these */
@@ -382,6 +386,8 @@ hb_ot_map_builder_t::compile (hb_ot_map_t                  &m,
 	  else
 	  {
 	    lookups.arrayZ[j].mask |= lookups.arrayZ[i].mask;
+	    if (lookups.arrayZ[i].random_shift < lookups.arrayZ[j].random_shift)
+	      lookups.arrayZ[j].random_shift = lookups.arrayZ[i].random_shift;
 	    lookups.arrayZ[j].auto_zwnj &= lookups.arrayZ[i].auto_zwnj;
 	    lookups.arrayZ[j].auto_zwj &= lookups.arrayZ[i].auto_zwj;
 	  }

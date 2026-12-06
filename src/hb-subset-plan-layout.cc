@@ -129,6 +129,8 @@ _collect_instanced_lookup_variations (
   {
     unsigned feature_index = record.get_feature_index ();
     if (!feature_indices->has (feature_index)) continue;
+    /* The first record of a feature wins, as in get_lookup_variations(). */
+    if (lookup_variations->has (feature_index)) continue;
 
     hb::shared_ptr<hb_set_t> lookups {hb_set_create ()};
     record.collect_lookups (&variations,
@@ -557,6 +559,10 @@ collect_layout_variation_indices (hb_subset_plan_t* plan)
     c.glyph_set = glyph_set;
   }
 #endif
+
+  /* A collection that ran out of budget is incomplete. */
+  if (unlikely (!plan->check_success (c.budget_remaining >= 0)))
+    return;
 
   remap_variation_indices (gdef->get_var_store (),
                            varidx_set, plan->normalized_coords,
