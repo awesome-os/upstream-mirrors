@@ -213,7 +213,10 @@
     PS_Decoder   psdecoder;
     TT_Face      face = (TT_Face)glyph->root.face;
     FT_Bool      hinting, scaled, force_scaling;
-    CFF_Font     cff  = (CFF_Font)face->extra.data;
+    /* scaling factor for unhinted outlines; 0 for whole font units */
+    FT_Long      unhinted_mul = 0;
+
+    CFF_Font  cff = (CFF_Font)face->extra.data;
 
     PSAux_Service            psaux         = (PSAux_Service)face->psaux;
     const CFF_Decoder_Funcs  decoder_funcs = psaux->cff_decoder_funcs;
@@ -598,6 +601,10 @@
                                                     charstring,
                                                     charstring_len );
         }
+
+        /* the points are in 26.6 pixels of `unhinted_mul` font units */
+        if ( psdecoder.unhinted_scale )
+          unhinted_mul = 0x10000L / psdecoder.unhinted_scale;
       }
 
       cff_free_glyph_data( face, &charstring, charstring_len );
@@ -685,6 +692,7 @@
       {
         FT_BBox            cbox;
         FT_Glyph_Metrics*  metrics = &glyph->root.metrics;
+        FT_Bool            has_hmetrics;
         FT_Bool            has_vertical_info;
 
 
@@ -694,18 +702,19 @@
         if ( size && size->root.metrics.y_ppem < 24 )
           glyph->root.outline.flags |= FT_OUTLINE_HIGH_PRECISION;
 
-        if ( face->horizontal.number_Of_HMetrics )
+        has_hmetrics = FT_BOOL( face->horizontal.number_Of_HMetrics );
+
+        if ( has_hmetrics )
         {
-          FT_Short   horiBearingX = 0;
-          FT_UShort  horiAdvance  = 0;
+          FT_Short   dummy;
+          FT_UShort  horiAdvance = 0;
 
 
           ( (SFNT_Service)face->sfnt )->get_metrics( face, 0,
                                                      glyph_index,
-                                                     &horiBearingX,
+                                                     &dummy,
                                                      &horiAdvance );
           metrics->horiAdvance          = horiAdvance;
-          metrics->horiBearingX         = horiBearingX;
           glyph->root.linearHoriAdvance = horiAdvance;
         }
         else
@@ -759,20 +768,26 @@
         {
           FT_Outline_Transform( &glyph->root.outline, &font_matrix );
 
-          metrics->horiAdvance = FT_MulFix( metrics->horiAdvance,
-                                            font_matrix.xx );
-          metrics->vertAdvance = FT_MulFix( metrics->vertAdvance,
-                                            font_matrix.yy );
+          /* Only adjust `horiAdvance` if its value comes from CFF data. */
+          if ( !has_hmetrics )
+            metrics->horiAdvance = FT_MulFix( metrics->horiAdvance,
+                                              font_matrix.xx );
+          /* The `vertAdvance` value does not come from CFF data */
+          /* so we don't scale it with `font_matrix.yy`.         */
         }
 
         if ( font_offset.x || font_offset.y )
         {
-          FT_Outline_Translate( &glyph->root.outline,
-                                font_offset.x,
-                                font_offset.y );
-
-          metrics->horiAdvance += font_offset.x;
-          metrics->vertAdvance += font_offset.y;
+          if ( unhinted_mul )
+            FT_Outline_Translate( &glyph->root.outline,
+                                  MUL_LONG( font_offset.x,
+                                            64 / unhinted_mul ),
+                                  MUL_LONG( font_offset.y,
+                                            64 / unhinted_mul ) );
+          else
+            FT_Outline_Translate( &glyph->root.outline,
+                                  font_offset.x,
+                                  font_offset.y );
         }
 
         if ( scaled || force_scaling )
@@ -786,7 +801,20 @@
 
 
           /* First of all, scale the points */
-          if ( !hinting || !decoder.builder.hints_funcs )
+          if ( unhinted_mul )
+          {
+            /* as 26.6 font units, like TrueType's unrounded points */
+            for ( n = cur->n_points; n > 0; n--, vec++ )
+            {
+              vec->x = ADD_LONG( FT_MulFix( MUL_LONG( vec->x, unhinted_mul ),
+                                            x_scale ),
+                                 32 ) >> 6;
+              vec->y = ADD_LONG( FT_MulFix( MUL_LONG( vec->y, unhinted_mul ),
+                                            y_scale ),
+                                 32 ) >> 6;
+            }
+          }
+          else if ( !hinting || !decoder.builder.hints_funcs )
             for ( n = cur->n_points; n > 0; n--, vec++ )
             {
               vec->x = FT_MulFix( vec->x, x_scale );
