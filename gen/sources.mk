@@ -897,6 +897,7 @@ boringssl_crypto_test_data := \
   crypto/fipsmodule/rand/ctrdrbg_vectors.txt \
   crypto/hmac/hmac_tests.txt \
   crypto/hpke/hpke_test_vectors.txt \
+  crypto/hpke/hpke_test_vectors_p384.txt \
   crypto/hpke/hpke_test_vectors_pq.txt \
   crypto/mldsa/mldsa_nist_keygen_44_tests.txt \
   crypto/mldsa/mldsa_nist_keygen_65_tests.txt \
@@ -2282,6 +2283,7 @@ boringssl_pki_test_data := \
   pki/testdata/ocsp_unittest/good_response.pem \
   pki/testdata/ocsp_unittest/good_response_invalid_serial.pem \
   pki/testdata/ocsp_unittest/good_response_invalid_status.pem \
+  pki/testdata/ocsp_unittest/good_response_issuer_name_normalization.pem \
   pki/testdata/ocsp_unittest/good_response_next_update.pem \
   pki/testdata/ocsp_unittest/good_response_sha256.pem \
   pki/testdata/ocsp_unittest/has_critical_ct_extension.pem \
