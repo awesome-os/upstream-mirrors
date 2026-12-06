@@ -354,12 +354,11 @@ ada_really_inline uint64_t neon_uppercase(uint8x16_t w) noexcept {
 // One 16-byte window covers typical userinfo (SetHref's "user:pass@").
 // Longer userinfo still misses inside the never_inline fast path. No
 // '@' is a single load + compare so the parse hot path stays cheap.
+// Fewer than 16 bytes always returns false: scan_plain_host rejects '@'
+// on its own, and a byte loop here would walk a short host twice.
 ada_really_inline bool authority_has_at(const uint8_t* p, size_t host_start,
                                         size_t n) noexcept {
   const size_t rem = n - host_start;
-  if (rem == 0) {
-    return false;
-  }
 #if ADA_NEON
   if (rem >= 16) {
     const uint8x16_t w = vld1q_u8(p + host_start);
@@ -387,17 +386,10 @@ ada_really_inline bool authority_has_at(const uint8_t* p, size_t host_start,
         _mm_movemask_epi8(_mm_cmpeq_epi8(w, _mm_set1_epi8('#'))));
     return delim == 0 || std::countr_zero(at) < std::countr_zero(delim);
   }
+#else
+  (void)p;
+  (void)rem;
 #endif
-  const size_t lim = host_start + rem;
-  for (size_t i = host_start; i < lim; ++i) {
-    const uint8_t c = p[i];
-    if (c == '@') {
-      return true;
-    }
-    if (c == '/' || c == '?' || c == '#') {
-      return false;
-    }
-  }
   return false;
 }
 
@@ -2355,6 +2347,7 @@ result_type parse_url_impl(std::string_view user_input,
             }
           }
 
+          url.host_type = base_url->host_type;
           url.has_opaque_path = base_url->has_opaque_path;
 
           // If c is U+003F (?), then set url's query to the empty string, and
@@ -2419,6 +2412,7 @@ result_type parse_url_impl(std::string_view user_input,
             url.update_host_to_base_host(base_url->get_hostname());
             url.update_base_port(base_url->retrieve_base_port());
           }
+          url.host_type = base_url->host_type;
           state = state::PATH;
           break;
         }
@@ -2688,6 +2682,7 @@ result_type parse_url_impl(std::string_view user_input,
             } else {
               url.update_host_to_base_host(base_url->get_host());
             }
+            url.host_type = base_url->host_type;
             // If the code point substring from pointer to the end of input does
             // not start with a Windows drive letter and base's path[0] is a
             // normalized Windows drive letter, then append base's path[0] to
@@ -2805,6 +2800,7 @@ result_type parse_url_impl(std::string_view user_input,
               url.update_base_search(s.empty() ? std::string_view("?") : s);
             }
           }
+          url.host_type = base_url->host_type;
           url.has_opaque_path = base_url->has_opaque_path;
 
           // If c is U+003F (?), then set url's query to the empty string and
