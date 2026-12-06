@@ -40,6 +40,10 @@ host into the hosted Darwin userspace.*
 *Inside the hosted macOS on DGX Spark: About This Mac (`Chip: Unknown`, `7.80 GB` memory, `macOS Golden Gate 27.2`)
 alongside `sysctl machdep.cpu` (`ARM processor`, `hw.cpufamily: 0`, `hw.ncpu: 4`) and `hw.optional.arm`.*
 
+When the boot script has no host CPU model to pass to `xnu.ko`, `machdep.cpu.brand_string` defaults to
+`Apple Virtual`. This lets tools such as Playwright recognize arm64 through Node.js's CPU model. Set `SOC_NAME`
+in the boot configuration to provide a custom brand string.
+
 ## How it works
 
 ```
@@ -60,6 +64,10 @@ alongside `sysctl machdep.cpu` (`ARM processor`, `hw.cpufamily: 0`, `hw.ncpu: 4`
   share the user half of the address space layout (4K pages).
 - **Devices**: kexts in `kexts/` give macOS a disk (a file on the Linux side), a display (a framebuffer Linux reads), a
   keyboard and pointer, an Ethernet link (a Linux network interface), a keystore and a GPU bridge.
+- **Channels**: two streams of bytes between the hosted system and Linux processes, each a character device on the
+  Linux side (`fki-ko/fki_chan.c`). What is written to `/dev/xnu-chan0` is typed into the hosted console.
+  `/dev/xnu-chan1` is the other end of the hosted system's `/dev/xnuchan1` (`kexts/XnuChan`), for one process on
+  each side: a ring of bytes each way, and nothing polls either end (the side that waits is woken by the other).
 - **GPU**: Metal in the hosted macOS runs on `gpu/xnu-cpu-metal` (metal2vulkan over Vulkan). Vulkan reaches the Linux
   host's GPU through the DRM bridge (`kexts/XnuDrm` → host call → `gpu/xnu-drm/xnudrmd` → the Linux render node), using
   Mesa's Venus driver; without a supported DRM bridge backend it falls back to Mesa lavapipe on the CPU.
@@ -81,7 +89,7 @@ Working on two arm64 Linux setups:
   - Boots to the full macOS desktop (Screen Sharing and SSH working) directly on bare-metal arm64 Linux with `CPUS=4`
     and 8 GiB of RAM reserved for XNU.
   - Renders on the GB10 (`Virtio-GPU Venus (NVIDIA GB10)`, `GPU=auto`) through `xnudrmd`'s virglrenderer backend for a
-    render node that is not virtio-gpu (`gpu/xnu-drm/xnudrmd_virgl.c`, virglrenderer 1.2.0: `tools/dgx-spark/README.md`),
+    render node that is not virtio-gpu (`gpu/xnu-drm/xnudrmd_virgl.c`, virglrenderer: `tools/dgx-spark/README.md`),
     or on the CPU (Mesa lavapipe, `GPU=off`).
 
 Shipping it as a hosted service (what is distributed, what a user installs to run Apple's macOS) is in
@@ -119,7 +127,8 @@ the system volume, AMFI is patched and SIP relaxed, and memory access is slower 
    IORESOURCE_SYSTEM_RAM`). Then
    `scripts/xnulinux-boot.sh` (on the arm64 Linux host): builds `fki.ko` and `xnu.ko` against the running kernel, brings
    up the network (and the GPU bridge when there is a render node) and boots the hosted system. Its console is
-   `scripts/xnu-console.sh`, its screen `tools/hosted/fb2png.py`, input `tools/hosted/xnu-input.py`. On a bare-metal
+   `scripts/xnu-console.sh`, its screen `tools/hosted/fb2png.py`, input `tools/hosted/xnu-input.py`, and live WebRTC
+   stream `tools/hosted/xnu-stream.py`. On a bare-metal
    host (such as a DGX Spark), set the carve-out (`mem=`, `carve_base=`, `carve_mb=`) to fit the machine's physical
    memory layout; its GPU needs virglrenderer installed before `xnudrmd` is built (`tools/dgx-spark/README.md`), or
    `GPU=off`.
@@ -129,6 +138,16 @@ the system volume, AMFI is patched and SIP relaxed, and memory access is slower 
 6. GPU (optional, on the Mac): `gpu/venus/build-darwin.sh` builds the hosted Vulkan driver, `gpu/xnu-cpu-metal/` the
    Metal plugin (see its README).
 
+## Release downloads
+
+Version tags publish `apple-kc-kit.tar.gz`, `XnuCpuMetal.bundle.tar.gz` and `SHA256SUMS` on
+[GitHub Releases](https://github.com/AFK-surf/xnulinux/releases). Verify the two archives with
+`sha256sum -c SHA256SUMS` (or `shasum -a 256 -c SHA256SUMS` on macOS). See
+[the hosted service guide](docs/hosted-service.md#22-the-kernel-kit) for setup and the kit layout.
+
+The `release` workflow also supports manual builds. Download the three files from its `release-assets`
+workflow artifact. To publish from a manual run, select an existing `v*` tag and enable `publish`.
+
 ## Repository layout and licenses
 
 The Linux side and the XNU side are kept apart by license and meet only at FKI. Every source file carries an
@@ -136,12 +155,13 @@ The Linux side and the XNU side are kept apart by license and meet only at FKI. 
 
 | Path | License | What |
 |---|---|---|
-| `fki-ko/`, `linux/` | GPL-2.0-only | FKI: the out-of-tree module for stock kernels, and the same as an in-tree driver |
+| `fki-ko/`, `linux/` | GPL-2.0-only | FKI: the out-of-tree module for stock kernels that `xnu.ko` runs on; `linux/` is a minimal in-tree driver of the FKI v0 subset only |
 | `xnu-ko/` | APSL-2.0 | `xnu.ko`: loads XNU's kernel collection and runs it; calls Linux only through `fki_*` |
 | `xnu-patches/` | APSL-2.0 | The LINUX64 machine layer and the other changes to XNU's sources, and their shared headers |
-| `kexts/` | APSL-2.0 | The hosted system's kexts (CPU, disk, keystore, Metal accelerator, DRM bridge) |
+| `kexts/` | APSL-2.0 | The hosted system's kexts (CPU, disk, keystore, Metal accelerator, DRM bridge, the byte channel) |
 | `kexts/XnuDisplay/`, `kexts/XnuEthernet/`, `kexts/XnuInput/` | BSD-2-Clause-Patent | Derived from [macOS-DroidVM](https://github.com/Droid-VM/macOS-DroidVM)'s kexts |
 | `gpu/xnu-cpu-metal/` | GPL-2.0-or-later | The Metal plugin over metal2vulkan (GPL-2.0-or-later); `XnuCpuMetalShim.h` is BSD-2-Clause-Patent (from [AdrenoMetal](https://github.com/UniXNU/AdrenoMetal)) |
+| `gpu/xnu-m2v-remote/` | GPL-2.0-or-later | The Metal plugin's renderer on another machine: the bridge's interface over a network (optional, `GPU=remote`) |
 | `gpu/xnu-drm/` | GPL-2.0-only, MIT | `xnudrmd` (the Linux end of the DRM bridge) is GPL; the protocol header and `darwin/` (built into Mesa) are MIT |
 | `gpu/venus/` | GPL-2.0-only; patches MIT | Build scripts and tests; the patches to Mesa and virglrenderer are under their upstream license (MIT) |
 | `gpu/xnu-cpu-metal/patches/` | upstream's | Patches to Mesa (MIT) and metal2vulkan (GPL-2.0-or-later) |
