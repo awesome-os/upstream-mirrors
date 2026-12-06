@@ -383,6 +383,11 @@ typedef struct {
   size_t nDefaultAtts;
   size_t allocDefaultAtts;
   DEFAULT_ATTRIBUTE *defaultAtts;
+  // Indices into `defaultAtts` of entries that carry a value, so that
+  // storeAtts can skip valueless declarations (e.g. #IMPLIED).
+  // Capacity is `allocDefaultAtts`, same as for `defaultAtts`.
+  size_t nValueDefaultIndex;
+  size_t *valueDefaultIndex;
   HASH_TABLE defaultAttForName;
 } ELEMENT_TYPE;
 
@@ -2288,14 +2293,16 @@ xmlSetHashSalt(XML_Parser parser, unsigned long hash_salt) {
   assert(! rootParser->m_parentParser);
 
   /* block after XML_Parse()/XML_ParseBuffer() has been called */
-  if (parserBusy(rootParser))
+  if (rootParser->m_parsingStatus.parsing != XML_INITIALIZED)
     return 0;
 
-  rootParser->m_hash_secret_salt_128.k[0] = 0;
-  rootParser->m_hash_secret_salt_128.k[1] = hash_salt;
+  const bool usableSalt = (hash_salt != 0); // to remain backwards compatible
 
-  if (hash_salt != 0) { // to remain backwards compatible
-    rootParser->m_hash_secret_salt_set = XML_TRUE;
+  rootParser->m_hash_secret_salt_set = (usableSalt ? XML_TRUE : XML_FALSE);
+
+  if (usableSalt) {
+    rootParser->m_hash_secret_salt_128.k[0] = 0;
+    rootParser->m_hash_secret_salt_128.k[1] = hash_salt;
 
     if (sizeof(unsigned long) == 4)
       ENTROPY_DEBUG("explicit(4)", rootParser->m_hash_secret_salt_128);
@@ -2324,7 +2331,7 @@ XML_SetHashSalt16Bytes(XML_Parser parser, const uint8_t entropy[16]) {
   assert(! rootParser->m_parentParser);
 
   /* block after XML_Parse()/XML_ParseBuffer() has been called */
-  if (parserBusy(rootParser))
+  if (rootParser->m_parsingStatus.parsing != XML_INITIALIZED)
     return XML_FALSE;
 
   sip_tokey(&(rootParser->m_hash_secret_salt_128), entropy);
@@ -4089,7 +4096,7 @@ doContent(XML_Parser parser, int startTagLevel, const ENCODING *enc,
       }
       break;
     case XML_TOK_END_TAG:
-      if (parser->m_tagLevel == startTagLevel)
+      if (parser->m_tagLevel <= startTagLevel)
         return XML_ERROR_ASYNC_ENTITY;
       else {
         size_t len;
@@ -4205,8 +4212,14 @@ doContent(XML_Parser parser, int startTagLevel, const ENCODING *enc,
           = doCdataSection(parser, enc, &next, end, nextPtr, haveMore, account);
       if (result != XML_ERROR_NONE)
         return result;
-      else if (! next) {
-        parser->m_processor = cdataSectionProcessor;
+      if (! next) {
+        OPEN_INTERNAL_ENTITY *const openEntity = parser->m_openInternalEntities;
+        if (openEntity) {
+          openEntity->entity->insideCdata = true;
+          parser->m_processor = internalEntityProcessor;
+        } else {
+          parser->m_processor = cdataSectionProcessor;
+        }
         return result;
       }
     } break;
@@ -4510,9 +4523,10 @@ storeAtts(XML_Parser parser, const ENCODING *enc, const char *attStr,
     parser->m_idAttIndex = -1;
 
   /* do attribute defaulting */
-  for (size_t i = 0; i < nDefaultAtts; i++) {
-    const DEFAULT_ATTRIBUTE *da = elementType->defaultAtts + i;
-    if (! (da->id->name)[-1] && da->value) {
+  for (size_t i = 0; i < elementType->nValueDefaultIndex; i++) {
+    const DEFAULT_ATTRIBUTE *da
+        = elementType->defaultAtts + elementType->valueDefaultIndex[i];
+    if (! (da->id->name)[-1]) {
       if (da->id->prefix) {
         if (da->id->xmlns) {
           enum XML_Error result = addBinding(parser, da->id->prefix, da->id,
@@ -7446,16 +7460,29 @@ internalEntityProcessor(XML_Parser parser, const char *s, const char *end,
                         tok, next, &next, XML_FALSE, XML_FALSE,
                         XML_ACCOUNT_ENTITY_EXPANSION);
     } else {
-      result = doContent(parser, openEntity->startTagLevel,
-                         parser->m_internalEncoding, textStart, textEnd, &next,
-                         XML_FALSE, XML_ACCOUNT_ENTITY_EXPANSION);
+      if (entity->insideCdata) {
+        const char *start = textStart;
+        result = doCdataSection(parser, parser->m_internalEncoding, &start,
+                                textEnd, &next, XML_FALSE,
+                                XML_ACCOUNT_ENTITY_EXPANSION);
+        if (start) { // i.e. CDATA end reached
+          entity->insideCdata = false;
+          triggerReenter(parser);
+        }
+      } else
+        result = doContent(parser, openEntity->startTagLevel,
+                           parser->m_internalEncoding, textStart, textEnd,
+                           &next, XML_FALSE, XML_ACCOUNT_ENTITY_EXPANSION);
     }
 
     if (result != XML_ERROR_NONE)
       return result;
+
+    assert(next != NULL);
+
     // Check if entity is complete, if not, mark down how much of it is
     // processed
-    if (textEnd != next
+    if ((textEnd != next || entity->insideCdata)
         && (parser->m_parsingStatus.parsing == XML_SUSPENDED
             || (parser->m_parsingStatus.parsing == XML_PARSING
                 && parser->m_reenter))) {
@@ -8142,7 +8169,8 @@ static void
 callDefaultHandler(XML_Parser parser, const XML_Char *s, size_t len) {
   assert(parser->m_defaultHandler != NULL);
   beforeHandler(parser);
-  while (parser->m_defaultHandler && len > INT_MAX) {
+  while (parser->m_defaultHandler && len > INT_MAX
+         && (SIZE_MAX / sizeof(XML_Char) > INT_MAX)) {
     parser->m_defaultHandler(parser->m_handlerArg, s, INT_MAX);
     s += INT_MAX;
     len -= INT_MAX;
@@ -8205,7 +8233,8 @@ static void
 reportCharacterData(XML_Parser parser, const XML_Char *s, size_t len) {
   assert(parser->m_characterDataHandler != NULL);
   beforeHandler(parser);
-  while (parser->m_characterDataHandler && len > INT_MAX) {
+  while (parser->m_characterDataHandler && len > INT_MAX
+         && (SIZE_MAX / sizeof(XML_Char) > INT_MAX)) {
     parser->m_characterDataHandler(parser->m_handlerArg, s, INT_MAX);
     s += INT_MAX;
     len -= INT_MAX;
@@ -8221,16 +8250,15 @@ static int
 defineAttribute(ELEMENT_TYPE *type, ATTRIBUTE_ID *attId, bool isCdata,
                 bool isId, const XML_Char *value, XML_Parser parser) {
   DEFAULT_ATTRIBUTE *att;
-  if (value || isId) {
-    /* The handling of default attributes gets messed up if we have
-       a default which duplicates a non-default. */
-    NAMED *const nameFound
-        = lookup(parser, &(type->defaultAttForName), attId->name, 0);
-    if (nameFound)
-      return 1;
-    if (isId && ! type->idAtt && ! attId->xmlns)
-      type->idAtt = attId;
-  }
+
+  NAMED *const nameFound
+      = lookup(parser, &(type->defaultAttForName), attId->name, 0);
+  if (nameFound)
+    return 1;
+
+  if (isId && ! type->idAtt && ! attId->xmlns)
+    type->idAtt = attId;
+
   if (type->nDefaultAtts == type->allocDefaultAtts) {
     /* Detect and prevent integer overflow */
     if (type->allocDefaultAtts > SIZE_MAX / 2) {
@@ -8247,12 +8275,21 @@ defineAttribute(ELEMENT_TYPE *type, ATTRIBUTE_ID *attId, bool isCdata,
       return 0;
     }
 
+    /* Grow the index list first: if the second allocation fails, the
+     * element type is left with its previous, still consistent capacity
+     * and defineAttribute() can be retried by the next declaration. */
+    size_t *const tempIndex
+        = REALLOC(parser, type->valueDefaultIndex, (count * sizeof(size_t)));
+    if (tempIndex == NULL)
+      return 0;
+    type->valueDefaultIndex = tempIndex;
+
     DEFAULT_ATTRIBUTE *const temp = REALLOC(
         parser, type->defaultAtts, (count * sizeof(DEFAULT_ATTRIBUTE)));
     if (temp == NULL)
       return 0;
-    type->allocDefaultAtts = count;
     type->defaultAtts = temp;
+    type->allocDefaultAtts = count;
   }
   att = type->defaultAtts + type->nDefaultAtts;
   att->id = attId;
@@ -8279,6 +8316,8 @@ defineAttribute(ELEMENT_TYPE *type, ATTRIBUTE_ID *attId, bool isCdata,
     nameAndDefaultAttribute->initialized = true;
   }
 
+  if (value)
+    type->valueDefaultIndex[type->nValueDefaultIndex++] = type->nDefaultAtts;
   type->nDefaultAtts += 1;
   return 1;
 }
@@ -8317,7 +8356,7 @@ getAttributeId(XML_Parser parser, const ENCODING *enc, const char *start,
                const char *end) {
   DTD *const dtd = parser->m_dtd; /* save one level of indirection */
   ATTRIBUTE_ID *id;
-  const XML_Char *name;
+  XML_Char *name;
   if (! poolAppendChar(&dtd->pool, XML_T('\0')))
     return NULL;
   name = poolStoreString(&dtd->pool, enc, start, end);
@@ -8325,40 +8364,59 @@ getAttributeId(XML_Parser parser, const ENCODING *enc, const char *start,
     return NULL;
   /* skip quotation mark - its storage will be reused (like in name[-1]) */
   ++name;
-  id = (ATTRIBUTE_ID *)lookup(parser, &dtd->attributeIds, name,
-                              sizeof(ATTRIBUTE_ID));
-  if (! id)
-    return NULL;
-  if (id->name != name)
+
+  // NOTE: We cannot insert a half-made attribute into the table
+  //       and leave it there on out-of-memory later in this function.
+  //       So we work on a temporary `ATTRIBUTE_ID` instance and only
+  //       insert a copy of it into the table in the end when all else
+  //       has worked out already.
+
+  // Does an entry already exist?
+  id = (ATTRIBUTE_ID *)lookup(parser, &dtd->attributeIds, name, 0);
+  if (id != NULL) {
     poolDiscard(&dtd->pool);
-  else {
-    poolFinish(&dtd->pool);
-    if (! parser->m_ns)
-      ;
-    else if (name[0] == XML_T(ASCII_x) && name[1] == XML_T(ASCII_m)
-             && name[2] == XML_T(ASCII_l) && name[3] == XML_T(ASCII_n)
-             && name[4] == XML_T(ASCII_s)
-             && (name[5] == XML_T('\0') || name[5] == XML_T(ASCII_COLON))) {
+    return id;
+  }
+  poolFinish(&dtd->pool);
+
+  ATTRIBUTE_ID tempId;
+  memset(&tempId, 0, sizeof(ATTRIBUTE_ID));
+  tempId.name = name;
+
+  if (parser->m_ns) {
+    if (name[0] == XML_T(ASCII_x) && name[1] == XML_T(ASCII_m)
+        && name[2] == XML_T(ASCII_l) && name[3] == XML_T(ASCII_n)
+        && name[4] == XML_T(ASCII_s)
+        && (name[5] == XML_T('\0') || name[5] == XML_T(ASCII_COLON))) {
       if (name[5] == XML_T('\0'))
-        id->prefix = &dtd->defaultPrefix;
-      else
-        id->prefix = (PREFIX *)lookup(parser, &dtd->prefixes, name + 6,
-                                      sizeof(PREFIX));
-      id->xmlns = true;
+        tempId.prefix = &dtd->defaultPrefix;
+      else {
+        tempId.prefix = (PREFIX *)lookup(parser, &dtd->prefixes, name + 6,
+                                         sizeof(PREFIX));
+        if (! tempId.prefix)
+          return NULL;
+      }
+      tempId.xmlns = true;
     } else {
       size_t i;
       for (i = 0; name[i]; i++) {
         /* attributes without prefix are *not* in the default namespace */
         if (name[i] == XML_T(ASCII_COLON)) {
-          if (! poolAppendChars(&dtd->pool, name, i))
+          if (! poolAppendChars(&dtd->pool, name, i)) {
+            poolDiscard(&dtd->pool);
             return NULL;
-          if (! poolAppendChar(&dtd->pool, XML_T('\0')))
+          }
+          if (! poolAppendChar(&dtd->pool, XML_T('\0'))) {
+            poolDiscard(&dtd->pool);
             return NULL;
-          id->prefix = (PREFIX *)lookup(parser, &dtd->prefixes,
-                                        poolStart(&dtd->pool), sizeof(PREFIX));
-          if (! id->prefix)
+          }
+          tempId.prefix = (PREFIX *)lookup(
+              parser, &dtd->prefixes, poolStart(&dtd->pool), sizeof(PREFIX));
+          if (! tempId.prefix) {
+            poolDiscard(&dtd->pool);
             return NULL;
-          if (id->prefix->name == poolStart(&dtd->pool))
+          }
+          if (tempId.prefix->name == poolStart(&dtd->pool)) // i.e. a new entry
             poolFinish(&dtd->pool);
           else
             poolDiscard(&dtd->pool);
@@ -8367,6 +8425,15 @@ getAttributeId(XML_Parser parser, const ENCODING *enc, const char *start,
       }
     }
   }
+
+  id = (ATTRIBUTE_ID *)lookup(parser, &dtd->attributeIds, name,
+                              sizeof(ATTRIBUTE_ID));
+  if (! id)
+    return NULL;
+
+  assert(id->name == name); // i.e. a new entry, we checked for existence above
+  memcpy(id, &tempId, sizeof(ATTRIBUTE_ID));
+
   return id;
 }
 
@@ -8594,6 +8661,7 @@ dtdReset(DTD *p, XML_Parser parser) {
       break;
     hashTableDestroy(&(e->defaultAttForName));
     FREE(parser, e->defaultAtts);
+    FREE(parser, e->valueDefaultIndex);
   }
   hashTableClear(&(p->generalEntities));
 #ifdef XML_DTD
@@ -8636,6 +8704,7 @@ dtdDestroy(DTD *p, XML_Bool isDocEntity, XML_Parser parser) {
       break;
     hashTableDestroy(&(e->defaultAttForName));
     FREE(parser, e->defaultAtts);
+    FREE(parser, e->valueDefaultIndex);
   }
   hashTableDestroy(&(p->generalEntities));
 #ifdef XML_DTD
@@ -8735,9 +8804,16 @@ dtdCopy(XML_Parser oldParser, DTD *newDtd, const DTD *oldDtd,
       if (oldE->nDefaultAtts > SIZE_MAX / sizeof(DEFAULT_ATTRIBUTE)) {
         return 0;
       }
+      newE->valueDefaultIndex
+          = MALLOC(parser, oldE->nDefaultAtts * sizeof(size_t));
+      if (! newE->valueDefaultIndex) {
+        return 0;
+      }
       newE->defaultAtts
           = MALLOC(parser, oldE->nDefaultAtts * sizeof(DEFAULT_ATTRIBUTE));
       if (! newE->defaultAtts) {
+        FREE(parser, newE->valueDefaultIndex);
+        newE->valueDefaultIndex = NULL;
         return 0;
       }
     }
@@ -8745,6 +8821,10 @@ dtdCopy(XML_Parser oldParser, DTD *newDtd, const DTD *oldDtd,
       newE->idAtt = (ATTRIBUTE_ID *)lookup(oldParser, &(newDtd->attributeIds),
                                            oldE->idAtt->name, 0);
     newE->allocDefaultAtts = newE->nDefaultAtts = oldE->nDefaultAtts;
+    newE->nValueDefaultIndex = oldE->nValueDefaultIndex;
+    if (oldE->nValueDefaultIndex)
+      memcpy(newE->valueDefaultIndex, oldE->valueDefaultIndex,
+             oldE->nValueDefaultIndex * sizeof(size_t));
     if (oldE->prefix)
       newE->prefix = (PREFIX *)lookup(oldParser, &(newDtd->prefixes),
                                       oldE->prefix->name, 0);
