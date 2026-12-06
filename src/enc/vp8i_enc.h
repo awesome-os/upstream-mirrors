@@ -215,8 +215,8 @@ typedef struct {
   score_t D, SD;            // Distortion, spectral distortion
   score_t H, R, score;      // header bits, rate, score.
   int16_t y_dc_levels[16];  // Quantized levels for luma-DC, luma-AC, chroma.
-  int16_t y_ac_levels[16][16];
-  int16_t uv_levels[4 + 4][16];
+  int16_t y_ac_levels[16 * 16];
+  int16_t uv_levels[(4 + 4) * 16];
   int mode_i16;          // mode number for intra16 prediction
   uint8_t modes_i4[16];  // mode numbers for intra4 predictions
   int mode_uv;           // mode number of chroma prediction
@@ -494,6 +494,12 @@ void VP8AdjustFilterStrength(VP8EncIterator* const it);
 int VP8FilterStrengthFromDelta(int sharpness, int delta);
 
 // misc utils for picture_*.c:
+
+#ifdef PTRDIFF_MAX
+#define WEBP_PTRDIFF_MAX PTRDIFF_MAX
+#else
+#define WEBP_PTRDIFF_MAX ((ptrdiff_t)(~(size_t)0 >> 1))
+#endif
 
 // Returns true if 'picture' is non-NULL and dimensions/colorspace are within
 // their valid ranges. If returning false, the 'error_code' in 'picture' is
