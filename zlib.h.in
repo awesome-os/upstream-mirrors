@@ -768,14 +768,14 @@ Z_EXTERN z_size_t Z_EXPORT deflateBound_z(z_stream *strm, z_size_t sourceLen);
 /*
      deflateBound() returns an upper bound on the compressed size after
    deflation of sourceLen bytes.  It must be called after deflateInit() or
-   deflateInit2(), and after deflateSetHeader(), if used.  This would be used
-   to allocate an output buffer for deflation in a single pass, and so would be
-   called before deflate().  If that first deflate() call is provided the
-   sourceLen input bytes, an output buffer allocated to the size returned by
-   deflateBound(), and the flush value Z_FINISH, then deflate() is guaranteed
-   to return Z_STREAM_END.  Note that it is possible for the compressed size to
-   be larger than the value returned by deflateBound() if flush options other
-   than Z_FINISH or Z_NO_FLUSH are used.
+   deflateInit2(), and after deflateSetHeader() or deflateSetDictionary(), if
+   used.  This would be used to allocate an output buffer for deflation in a
+   single pass, and so would be called before deflate().  If that first
+   deflate() call is provided the sourceLen input bytes, an output buffer
+   allocated to the size returned by deflateBound(), and the flush value
+   Z_FINISH, then deflate() is guaranteed to return Z_STREAM_END.  Note that it
+   is possible for the compressed size to be larger than the value returned by
+   deflateBound() if flush options other than Z_FINISH or Z_NO_FLUSH are used.
 
      deflateBound_z() is the same, but takes and returns a size_t length.  Note
    that a long is 32 bits on Windows.
@@ -785,7 +785,7 @@ Z_EXTERN int Z_EXPORT deflatePending(z_stream *strm, uint32_t *pending, int *bit
 /*
      deflatePending() returns the number of bytes and bits of output that have
    been generated, but not yet provided in the available output.  The bytes not
-   provided would be due to the available output space having being consumed.
+   provided would be due to the available output space having been consumed.
    The number of bits of output not provided are between 0 and 7, where they
    await more bits to join them in order to fill out a full byte.  If pending
    or bits are NULL, then those values are not set.
@@ -857,8 +857,7 @@ Z_EXTERN int Z_EXPORT inflateInit2(z_stream *strm, int  windowBits);
    instead.  windowBits must be greater than or equal to the windowBits value
    provided to deflateInit2() while compressing, or it must be equal to 15 if
    deflateInit2() was not used.  If a compressed stream with a larger window
-   size is given as input, inflate() will return with the error code
-   Z_DATA_ERROR instead of trying to allocate a larger window.
+   size is given as input, inflate() may return with a Z_DATA_ERROR.
 
      windowBits can also be zero to request that inflate use the window size in
    the zlib header of the compressed stream.
@@ -1074,9 +1073,10 @@ Z_EXTERN int Z_EXPORT inflateGetHeader(z_stream *strm, gz_headerp head);
    a terminating zero.  If any of extra, name, or comment are not present in
    the header, then that field's pointer is set to NULL.  This allows the use
    of deflateSetHeader() with the returned structure to duplicate the header.
-   Note that if those fields initially pointed to allocated memory, then the
-   application will need to save them elsewhere so that they can be eventually
-   freed.
+   Though take care that none of the fields were truncated before so using it,
+   lest havoc ensue.  Note that if those fields initially pointed to allocated
+   memory, then the application will need to save them elsewhere so that they
+   can be eventually freed.
 
      If inflateGetHeader is not used, then the header information is simply
    discarded.  The header is always checked for validity, including the header
@@ -1446,7 +1446,8 @@ Z_EXTERN int Z_EXPORT gzread(gzFile file, void *buf, unsigned len);
      gzread returns the number of uncompressed bytes actually read, less than
    len for end of file, or -1 for error.  If len is too large to fit in an int,
    then nothing is read, -1 is returned, and the error state is set to
-   Z_STREAM_ERROR.
+   Z_STREAM_ERROR. If some data was read before an error, then that data is
+   returned until exhausted, after which the next call will signal the error.
 */
 
 Z_EXTERN size_t Z_EXPORT gzfread (void *buf, size_t size, size_t nitems, gzFile file);
@@ -1524,8 +1525,9 @@ Z_EXTERN char * Z_EXPORT gzgets(gzFile file, char *buf, int len);
    left untouched.
 
      gzgets returns buf which is a null-terminated string, or it returns NULL
-   for end-of-file or in case of error.  If there was an error, the contents at
-   buf are indeterminate.
+   for end-of-file or in case of error. If some data was read before an error,
+   then that data is returned until exhausted, after which the next call will
+   return NULL to signal the error.
 */
 
 Z_EXTERN int Z_EXPORT gzputc(gzFile file, int c);
@@ -1536,11 +1538,14 @@ Z_EXTERN int Z_EXPORT gzputc(gzFile file, int c);
 
 Z_EXTERN int Z_EXPORT gzgetc(gzFile file);
 /*
-     Read and decompress one byte from file.  gzgetc returns this byte or -1
-   in case of end of file or error.  This is implemented as a macro for speed.
-   As such, it does not do all of the checking the other functions do.  I.e.
-   it does not check to see if file is NULL, nor whether the structure file
-   points to has been clobbered or not.
+      Read and decompress one byte from file. gzgetc returns this byte or -1 in
+   case of end of file or error. If some data was read before an error, then
+   that data is returned until exhausted, after which the next call will return
+   -1 to signal the error.
+
+      This is implemented as a macro for speed. As such, it does not do all of
+   the checking the other functions do. I.e. it does not check to see if file
+   is NULL, nor whether the structure file points to has been clobbered or not.
 */
 
 Z_EXTERN int Z_EXPORT gzungetc(int c, gzFile file);
@@ -1723,7 +1728,7 @@ Z_EXTERN unsigned long Z_EXPORT adler32(unsigned long adler, const unsigned char
      Update a running Adler-32 checksum with the bytes buf[0..len-1] and
    return the updated checksum. An Adler-32 value is in the range of a 32-bit
    unsigned integer. If buf is Z_NULL, this function returns the required
-   initial value for the checksum.
+   initial value for the checksum. In that case, len must be zero.
 
      An Adler-32 checksum is almost as reliable as a CRC-32 but can be computed
    much faster.
@@ -1784,14 +1789,14 @@ Z_EXTERN unsigned long Z_EXPORT crc32_combine(unsigned long crc1, unsigned long 
    seq1 and seq2 with lengths len1 and len2, CRC-32 check values were
    calculated for each, crc1 and crc2.  crc32_combine() returns the CRC-32
    check value of seq1 and seq2 concatenated, requiring only crc1, crc2, and
-   len2. len2 must be non-negative.
+   len2. len2 must be non-negative, otherwise zero is returned.
 */
 
 /*
 Z_EXTERN unsigned long Z_EXPORT crc32_combine_gen(z_off_t len2);
 
      Return the operator corresponding to length len2, to be used with
-   crc32_combine_op(). len2 must be non-negative.
+   crc32_combine_op(). len2 must be non-negative, otherwise zero is returned.
 */
 
 Z_EXTERN unsigned long Z_EXPORT crc32_combine_op(unsigned long crc1, unsigned long crc2,
@@ -1887,7 +1892,7 @@ Z_EXTERN int Z_EXPORT gzgetc_(gzFile file);  /* backward compatibility */
    Z_EXTERN unsigned long Z_EXPORT @ZLIB_SYMBOL_PREFIX@crc32_combine_gen(z_off_t);
 #endif
 
-/* undocumented functions */
+/* undocumented functions (not part of the zlib API) */
 Z_EXTERN const char     * Z_EXPORT zError           (int);
 Z_EXTERN int              Z_EXPORT inflateSyncPoint (z_stream *);
 Z_EXTERN const uint32_t * Z_EXPORT get_crc_table    (void);

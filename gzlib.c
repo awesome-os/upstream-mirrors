@@ -43,6 +43,7 @@ static gzFile gz_state_init(void) {
     state->mode = GZ_NONE;
     state->level = Z_DEFAULT_COMPRESSION;
     state->strategy = Z_DEFAULT_STRATEGY;
+    state->err = Z_OK;
     state->msg = NULL;
 
     state->past = 0;
@@ -62,6 +63,7 @@ static void gz_reset(gz_state *state) {
         state->eof = 0;             /* not at end of file */
         state->past = 0;            /* have not read past end yet */
         state->how = LOOK;          /* look for gzip header */
+        state->junk = -1;           /* mark first member */
     }
     else                            /* for writing ... */
         state->reset = 0;           /* no deflateReset pending */
@@ -306,7 +308,7 @@ gzFile Z_EXPORT PREFIX(gzdopen)(int fd, const char *mode) {
     gzFile gz;
     char path[32];         /* identifier for error messages */
 
-    if (fd == -1)
+    if (fd < 0)
         return NULL;
     (void)snprintf(path, 32, "<fd:%d>", fd); /* for debugging */
     gz = gz_open(path, fd, mode);
