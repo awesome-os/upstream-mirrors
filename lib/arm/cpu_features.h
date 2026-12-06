@@ -43,8 +43,39 @@
 #define ARM_CPU_FEATURE_CRC32		(1 << 3)
 #define ARM_CPU_FEATURE_SHA3		(1 << 4)
 #define ARM_CPU_FEATURE_DOTPROD		(1 << 5)
+/* When adding a feature, also update the condition for enabling detection. */
 
+/*
+ * PREFER_PMULL is always set on macOS, and elsewhere it can be set only on
+ * arm64 Linux; see arm_cpu_prefers_pmull().  The exceptions are freestanding
+ * builds, which don't detect CPU features, and test builds, which always detect
+ * it at runtime so that it can be disabled.
+ */
+#if defined(__APPLE__) && !defined(FREESTANDING)
+#  include <TargetConditionals.h>
+#endif
+#if defined(TEST_SUPPORT__DO_NOT_USE) || \
+	(defined(__linux__) && defined(ARCH_ARM64))
+#  define HAVE_PREFER_PMULL(features)	\
+	((features) & ARM_CPU_FEATURE_PREFER_PMULL)
+#  define HAVE_PREFER_PMULL_STATIC	0
+#elif defined(__APPLE__) && !defined(FREESTANDING) && TARGET_OS_OSX
+#  define HAVE_PREFER_PMULL(features)	1
+#  define HAVE_PREFER_PMULL_STATIC	1
+#else
+#  define HAVE_PREFER_PMULL(features)	0
+#  define HAVE_PREFER_PMULL_STATIC	1
+#endif
+
+/*
+ * Enable the CPU feature detection code if it is needed: not a freestanding
+ * build, at least one feature it can find is not statically known, and there is
+ * an implementation of CPU feature detection for the platform.
+ */
 #if !defined(FREESTANDING) && \
+    !(defined(__ARM_NEON) && defined(__ARM_FEATURE_CRYPTO) && \
+      defined(__ARM_FEATURE_CRC32) && defined(__ARM_FEATURE_SHA3) && \
+      defined(__ARM_FEATURE_DOTPROD) && HAVE_PREFER_PMULL_STATIC) && \
     (defined(__GNUC__) || defined(__clang__) || defined(_MSC_VER)) && \
     (defined(__linux__) || \
      (defined(__APPLE__) && defined(ARCH_ARM64)) || \
@@ -93,8 +124,10 @@ static inline u32 get_arm_cpu_features(void) { return 0; }
 /* PMULL */
 #ifdef __ARM_FEATURE_CRYPTO
 #  define HAVE_PMULL(features)	1
+#  define HAVE_PMULL_NATIVE	1
 #else
 #  define HAVE_PMULL(features)	((features) & ARM_CPU_FEATURE_PMULL)
+#  define HAVE_PMULL_NATIVE	0
 #endif
 #if defined(ARCH_ARM64) && HAVE_NEON_INTRIN && \
 	(GCC_PREREQ(7, 1) || defined(__clang__) || defined(_MSC_VER)) && \
