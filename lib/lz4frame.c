@@ -180,6 +180,14 @@ static void LZ4F_free(void* p, LZ4F_CustomMem cmem)
     FREEMEM(p);
 }
 
+/* customAlloc and customFree : both defined (customCalloc is optional), or none (default allocator).
+ * Other combinations would mix custom and default functions : memory freed by another allocator */
+static int LZ4F_isValidCMem(LZ4F_CustomMem cmem)
+{
+    if ((cmem.customAlloc == NULL) && (cmem.customCalloc == NULL) && (cmem.customFree == NULL)) return 1;
+    return (cmem.customAlloc != NULL) && (cmem.customFree != NULL);
+}
+
 
 /*-************************************
 *  Debug
@@ -716,7 +724,7 @@ LZ4F_createCDict_advanced(LZ4F_CustomMem cmem, const void* dictBuffer, size_t di
 
     DEBUGLOG(4, "LZ4F_createCDict_advanced");
 
-    if (!dictStart)
+    if (!dictStart || !LZ4F_isValidCMem(cmem))
         return NULL;
     cdict = (LZ4F_CDict*)LZ4F_malloc(sizeof(*cdict), cmem);
     if (!cdict)
@@ -775,8 +783,9 @@ void LZ4F_freeCDict(LZ4F_CDict* cdict)
 LZ4F_cctx*
 LZ4F_createCompressionContext_advanced(LZ4F_CustomMem customMem, unsigned version)
 {
-    LZ4F_cctx* const cctxPtr =
-        (LZ4F_cctx*)LZ4F_calloc(sizeof(LZ4F_cctx), customMem);
+    LZ4F_cctx* cctxPtr;
+    if (!LZ4F_isValidCMem(customMem)) return NULL;
+    cctxPtr = (LZ4F_cctx*)LZ4F_calloc(sizeof(LZ4F_cctx), customMem);
     if (cctxPtr==NULL) return NULL;
 
     cctxPtr->cmem = customMem;
@@ -2803,7 +2812,9 @@ struct LZ4F_dctx_s {
 
 LZ4F_dctx* LZ4F_createDecompressionContext_advanced(LZ4F_CustomMem customMem, unsigned version)
 {
-    LZ4F_dctx* const dctx = (LZ4F_dctx*)LZ4F_calloc(sizeof(LZ4F_dctx), customMem);
+    LZ4F_dctx* dctx;
+    if (!LZ4F_isValidCMem(customMem)) return NULL;
+    dctx = (LZ4F_dctx*)LZ4F_calloc(sizeof(LZ4F_dctx), customMem);
     if (dctx == NULL) return NULL;
 
     dctx->cmem = customMem;
@@ -3092,18 +3103,26 @@ static void LZ4F_moveDictBeforeTmpOut(LZ4F_dctx* dctx, size_t flushSize)
 }
 
 /* LZ4F_updateDict() :
- * only used for LZ4F_blockLinked mode, and for the first block decoded progressively (see LZ4F_decodeProgressive())
+ * A linked block references the previous 64 KB of output.
+ * After each output [dstPtr, dstPtr+dstSize) (a block, or a part of it),
+ * records where this history is, for the next block :
+ * [dict, dict+dictSize) is contiguous, and ends with dstPtr+dstSize.
+ * It stays within dstBuffer (from @dstBufferStart) when possible, otherwise it's copied into tmpOutBuffer.
  * Condition : @dstPtr != NULL
  */
 static void LZ4F_updateDict(LZ4F_dctx* dctx,
                       const BYTE* dstPtr, size_t dstSize, const BYTE* dstBufferStart,
                       unsigned withinTmp)
 {
+    assert(dctx != NULL);
     assert(dstPtr != NULL);
     if (dctx->dictSize==0) dctx->dict = (const BYTE*)dstPtr;  /* will lead to prefix mode */
     assert(dctx->dict != NULL);
 
-    if (dctx->dict + dctx->dictSize == dstPtr) {  /* prefix mode, everything within dstBuffer */
+    /* prefix mode : the output follows the history within the same buffer.
+     * A history filling tmpOutBuffer can only be followed by another allocation : not a continuation. */
+    if ( (dctx->dict + dctx->dictSize == dstPtr)
+      && !((dctx->dict == dctx->tmpOutBuffer) && (dctx->dictSize >= dctx->tmpOutBufferCapacity)) ) {
         dctx->dictSize += dstSize;
         return;
     }

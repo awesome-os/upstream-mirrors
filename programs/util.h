@@ -42,11 +42,11 @@ extern "C" {
 #  include <io.h>         /* _chmod */
 #else
 #  include <unistd.h>     /* chown, stat */
+#  include <fcntl.h>      /* open, openat, O_* */
 # if PLATFORM_POSIX_VERSION < 200809L
 #  include <utime.h>      /* utime */
 # else
-#  include <fcntl.h>      /* AT_FDCWD */
-#  include <sys/stat.h>   /* for utimensat */
+#  include <sys/stat.h>   /* futimens */
 # endif
 #endif
 #include <time.h>         /* time */
@@ -232,26 +232,55 @@ UTIL_STATIC int UTIL_isRegFile(const char* infilename);
 UTIL_STATIC int UTIL_isRegFD(int fd);
 
 
-UTIL_STATIC int UTIL_setFileStat(const char *filename, stat_t *statbuf)
+#if PLATFORM_POSIX_VERSION >= 1
+/* UTIL_setFDStat() :
+ * gives @statbuf's modification time, owner and permissions to the open file @fd.
+ * Through the descriptor, they reach this file, even if its name @filename designates another one by then.
+ * Before POSIX.1-2008, which brings futimens(), the time is still set by name. */
+UTIL_STATIC int UTIL_setFDStat(int fd, const char* filename, const stat_t* statbuf)
 {
     int res = 0;
 
-    if (!UTIL_isRegFile(filename))
+    if (!UTIL_isRegFD(fd))
         return -1;
 
     {
-#if defined(_WIN32) || (PLATFORM_POSIX_VERSION < 200809L)
+#if PLATFORM_POSIX_VERSION < 200809L
         struct utimbuf timebuf;
         timebuf.actime = time(NULL);
         timebuf.modtime = statbuf->st_mtime;
         res += utime(filename, &timebuf);  /* set access and modification times */
 #else
         struct timespec timebuf[2];
+        (void)filename;
         timebuf[0].tv_sec  = 0;         /* tv_sec ignored when tv_nsec == UTIME_NOW */
         timebuf[0].tv_nsec = UTIME_NOW;
         timebuf[1]         = statbuf->st_mtim;  /* preserve sub-second precision */
-        res += utimensat(AT_FDCWD, filename, timebuf, 0);  /* set access and modification times */
+        res += futimens(fd, timebuf);  /* set access and modification times */
 #endif
+    }
+
+    res += fchown(fd, statbuf->st_uid, statbuf->st_gid);  /* Copy ownership */
+    res += fchmod(fd, statbuf->st_mode & 07777);  /* Copy file permissions */
+
+    errno = 0;
+    return -res; /* number of errors is returned */
+}
+
+#else
+
+/* UTIL_setFileStat() : same, by name, for systems without fchmod() (Windows) */
+UTIL_STATIC int UTIL_setFileStat(const char* filename, const stat_t* statbuf)
+{
+    int res = 0;
+
+    if (!UTIL_isRegFile(filename))
+        return -1;
+
+    {   struct utimbuf timebuf;
+        timebuf.actime = time(NULL);
+        timebuf.modtime = statbuf->st_mtime;
+        res += utime(filename, &timebuf);  /* set access and modification times */
     }
 
 #if !defined(_WIN32)
@@ -263,6 +292,7 @@ UTIL_STATIC int UTIL_setFileStat(const char *filename, stat_t *statbuf)
     errno = 0;
     return -res; /* number of errors is returned */
 }
+#endif
 
 
 UTIL_STATIC int UTIL_getFDStat(int fd, stat_t *statbuf)
@@ -385,10 +415,14 @@ UTIL_STATIC U64 UTIL_getTotalFileSize(const char** fileNamesTable, unsigned nbFi
 }
 
 
+/* UTIL_prepareFileList() : appends the names of the files of @dirName and of its subdirectories to *bufStart ;
+ * @return : their number ;
+ * a directory that can't be listed entirely is reported, and sets *listingError to 1 ;
+ * *bufStart == NULL on allocation error */
 #ifdef _WIN32
 #  define UTIL_HAS_CREATEFILELIST
 
-UTIL_STATIC int UTIL_prepareFileList(const char* dirName, char** bufStart, size_t* pos, char** bufEnd)
+UTIL_STATIC int UTIL_prepareFileList(const char* dirName, char** bufStart, size_t* pos, char** bufEnd, int* listingError)
 {
     char* path;
     size_t dirLength, nbFiles = 0;
@@ -397,7 +431,7 @@ UTIL_STATIC int UTIL_prepareFileList(const char* dirName, char** bufStart, size_
 
     dirLength = strlen(dirName);
     path = (char*) malloc(dirLength + 3);
-    if (!path) return 0;
+    if (!path) { free(*bufStart); *bufStart = NULL; return 0; }
 
     memcpy(path, dirName, dirLength);
     path[dirLength] = '\\';
@@ -405,27 +439,31 @@ UTIL_STATIC int UTIL_prepareFileList(const char* dirName, char** bufStart, size_
     path[dirLength+2] = 0;
 
     hFile=FindFirstFileA(path, &cFile);
+    free(path);
     if (hFile == INVALID_HANDLE_VALUE) {
         fprintf(stderr, "Cannot open directory '%s'\n", dirName);
+        *listingError = 1;
         return 0;
     }
-    free(path);
 
     do {
         size_t pathLength;
         int const fnameLength = (int)strlen(cFile.cFileName);
         path = (char*) malloc(dirLength + fnameLength + 2);
-        if (!path) { FindClose(hFile); return 0; }
+        if (!path) { FindClose(hFile); free(*bufStart); *bufStart = NULL; return 0; }
         memcpy(path, dirName, dirLength);
         path[dirLength] = '\\';
         memcpy(path+dirLength+1, cFile.cFileName, fnameLength);
         pathLength = dirLength+1+fnameLength;
         path[pathLength] = 0;
-        if (cFile.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+        if ((cFile.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) && IsReparseTagNameSurrogate(cFile.dwReserved0)) {
+            /* not followed : it may lead outside of the listed directory, or back to one being listed */
+            fprintf(stderr, "Warning : %s is a symbolic link, ignoring\n", path);
+        } else if (cFile.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
             if (strcmp (cFile.cFileName, "..") == 0 ||
                 strcmp (cFile.cFileName, ".") == 0) continue;
 
-            nbFiles += UTIL_prepareFileList(path, bufStart, pos, bufEnd);  /* Recursively call "UTIL_prepareFileList" with the new path. */
+            nbFiles += UTIL_prepareFileList(path, bufStart, pos, bufEnd, listingError);  /* Recursively call "UTIL_prepareFileList" with the new path. */
             if (*bufStart == NULL) { free(path); FindClose(hFile); return 0; }
         }
         else {
@@ -454,7 +492,7 @@ UTIL_STATIC int UTIL_prepareFileList(const char* dirName, char** bufStart, size_
 #  include <dirent.h>       /* opendir, readdir */
 #  include <string.h>       /* strerror, memcpy */
 
-UTIL_STATIC int UTIL_prepareFileList(const char* dirName, char** bufStart, size_t* pos, char** bufEnd)
+UTIL_STATIC int UTIL_prepareFileList(const char* dirName, char** bufStart, size_t* pos, char** bufEnd, int* listingError)
 {
     DIR* dir;
     struct dirent * entry;
@@ -463,6 +501,7 @@ UTIL_STATIC int UTIL_prepareFileList(const char* dirName, char** bufStart, size_
 
     if (!(dir = opendir(dirName))) {
         fprintf(stderr, "Cannot open directory '%s': %s\n", dirName, strerror(errno));
+        *listingError = 1;
         return 0;
     }
 
@@ -475,7 +514,7 @@ UTIL_STATIC int UTIL_prepareFileList(const char* dirName, char** bufStart, size_
             strcmp (entry->d_name, ".") == 0) continue;
         fnameLength = strlen(entry->d_name);
         path = (char*)malloc(dirLength + fnameLength + 2);
-        if (!path) { closedir(dir); return 0; }
+        if (!path) { closedir(dir); free(*bufStart); *bufStart = NULL; return 0; }
         memcpy(path, dirName, dirLength);
         path[dirLength] = '/';
         memcpy(path+dirLength+1, entry->d_name, fnameLength);
@@ -486,7 +525,7 @@ UTIL_STATIC int UTIL_prepareFileList(const char* dirName, char** bufStart, size_
             /* not followed : it may lead outside of the listed directory, or back to one being listed */
             fprintf(stderr, "Warning : %s is a symbolic link, ignoring\n", path);
         } else if (UTIL_isDirectory(path)) {
-            nbFiles += UTIL_prepareFileList(path, bufStart, pos, bufEnd);  /* Recursively call "UTIL_prepareFileList" with the new path. */
+            nbFiles += UTIL_prepareFileList(path, bufStart, pos, bufEnd, listingError);  /* Recursively call "UTIL_prepareFileList" with the new path. */
             if (*bufStart == NULL) { free(path); closedir(dir); return 0; }
         } else {
             if (*bufStart + *pos + pathLength >= *bufEnd) {
@@ -507,8 +546,7 @@ UTIL_STATIC int UTIL_prepareFileList(const char* dirName, char** bufStart, size_
 
     if (errno != 0) {
         fprintf(stderr, "readdir(%s) error: %s\n", dirName, strerror(errno));
-        free(*bufStart);
-        *bufStart = NULL;
+        *listingError = 1;
     }
     closedir(dir);
     return nbFiles;
@@ -516,10 +554,11 @@ UTIL_STATIC int UTIL_prepareFileList(const char* dirName, char** bufStart, size_
 
 #else
 
-UTIL_STATIC int UTIL_prepareFileList(const char* dirName, char** bufStart, size_t* pos, char** bufEnd)
+UTIL_STATIC int UTIL_prepareFileList(const char* dirName, char** bufStart, size_t* pos, char** bufEnd, int* listingError)
 {
     (void)bufStart; (void)bufEnd; (void)pos;
     fprintf(stderr, "Directory %s ignored (compiled without _WIN32 or _POSIX_C_SOURCE)\n", dirName);
+    *listingError = 1;
     return 0;
 }
 
@@ -527,29 +566,39 @@ UTIL_STATIC int UTIL_prepareFileList(const char* dirName, char** bufStart, size_
 
 /*
  * UTIL_createFileList - takes a list of files and directories (params: inputNames, inputNamesNb), scans directories,
- *                       and returns a new list of files (params: return value, allocatedBuffer, allocatedNamesNb).
+ *                       and returns a new list of files (params: return value, allocatedBuffer, allocatedNamesNb),
+ *                       with, for each file, the length of the name of the directory of inputNames it was found in,
+ *                       or 0 for a file of inputNames (param: rootLengths, to be freed).
+ *                       The list is empty when inputNames are only empty directories.
+ *                       A directory that can't be listed entirely is reported, and sets *listingError to 1 (otherwise 0) :
+ *                       the list holds the files found.
  * After finishing usage of the list the structures should be freed with UTIL_freeFileList(params: return value, allocatedBuffer)
- * In case of error UTIL_createFileList returns NULL and UTIL_freeFileList should not be called.
+ * In case of allocation error UTIL_createFileList returns NULL and UTIL_freeFileList should not be called.
  */
 UTIL_STATIC const char**
 UTIL_createFileList(const char** inputNames, unsigned inputNamesNb,
-                    char** allocatedBuffer, unsigned* allocatedNamesNb)
+                    char** allocatedBuffer, unsigned* allocatedNamesNb, size_t** rootLengths,
+                    int* listingError)
 {
     size_t pos;
     unsigned i, nbFiles;
     char* buf = (char*)malloc(LIST_SIZE_INCREASE);
     size_t bufSize = LIST_SIZE_INCREASE;
+    size_t* roots = NULL;
     const char** fileTable;
 
+    *listingError = 0;
     if (!buf) return NULL;
 
     for (i=0, pos=0, nbFiles=0; i<inputNamesNb; i++) {
+        unsigned n = nbFiles;
+        size_t rootLength = 0;
         if (!UTIL_isDirectory(inputNames[i])) {
             size_t const len = strlen(inputNames[i]) + 1;  /* include nul char */
             if (pos + len >= bufSize) {
                 while (pos + len >= bufSize) bufSize += LIST_SIZE_INCREASE;
                 buf = (char*)UTIL_realloc(buf, bufSize);
-                if (!buf) return NULL;
+                if (!buf) { free(roots); return NULL; }
             }
             assert(pos + len < bufSize);
             memcpy(buf + pos, inputNames[i], len);
@@ -557,16 +606,20 @@ UTIL_createFileList(const char** inputNames, unsigned inputNamesNb,
             nbFiles++;
         } else {
             char* bufend = buf + bufSize;
-            nbFiles += (unsigned)UTIL_prepareFileList(inputNames[i], &buf, &pos, &bufend);
-            if (buf == NULL) return NULL;
+            nbFiles += (unsigned)UTIL_prepareFileList(inputNames[i], &buf, &pos, &bufend, listingError);
+            if (buf == NULL) { free(roots); return NULL; }
             assert(bufend > buf);
             bufSize = (size_t)(bufend - buf);
+            rootLength = strlen(inputNames[i]);
+        }
+        if (nbFiles > n) {
+            roots = (size_t*)UTIL_realloc(roots, nbFiles * sizeof(*roots));
+            if (!roots) { free(buf); return NULL; }
+            while (n < nbFiles) roots[n++] = rootLength;
     }   }
 
-    if (nbFiles == 0) { free(buf); return NULL; }
-
     fileTable = (const char**)malloc(((size_t)nbFiles+1) * sizeof(const char*));
-    if (!fileTable) { free(buf); return NULL; }
+    if (!fileTable) { free(buf); free(roots); return NULL; }
 
     for (i=0, pos=0; i<nbFiles; i++) {
         fileTable[i] = buf + pos;
@@ -575,12 +628,14 @@ UTIL_createFileList(const char** inputNames, unsigned inputNamesNb,
 
     if (pos > bufSize) {
         free(buf);
+        free(roots);
         free((void*)fileTable);
         return NULL;
     }   /* can this happen ? */
 
     *allocatedBuffer = buf;
     *allocatedNamesNb = nbFiles;
+    *rootLengths = roots;
 
     return fileTable;
 }
@@ -591,6 +646,152 @@ UTIL_freeFileList(const char** filenameTable, char* allocatedBuffer)
 {
     free(allocatedBuffer);
     free((void*)filenameTable);
+}
+
+
+/*-****************************************
+*  Names relative to a directory
+******************************************/
+/* A file found in a directory of UTIL_createFileList()'s inputNames, its root, can be reached through a descriptor
+ * of its own directory : UTIL_openDir() opens each directory below the root without following links,
+ * and UTIL_openAt() doesn't follow the file either when it's a link.
+ * A directory replaced by a link once listed thus can't lead outside of the root.
+ * The descriptor is kept for the next files of the same directory : it still designates this directory, even renamed.
+ * Other names, and all names on systems without openat() (POSIX.1-2008, ex: Windows), are resolved as given. */
+#if (PLATFORM_POSIX_VERSION >= 1) && defined(AT_FDCWD) && defined(O_DIRECTORY) && defined(O_NOFOLLOW)
+#  define UTIL_HAS_OPENAT 1
+#  define UTIL_DIR_AS_GIVEN { AT_FDCWD, 0, NULL, 0 }
+#else
+#  define UTIL_HAS_OPENAT 0
+#  define UTIL_DIR_AS_GIVEN { -1, 0, NULL, 0 }
+#endif
+
+typedef struct {
+    int fd;              /* directory holding the files */
+    size_t prefix;       /* length of the part of their names designating this directory ; 0 : names resolved as given */
+    const char* name;    /* file it was opened for, */
+    size_t rootLength;   /* and the length of its root : see UTIL_openDir() */
+} UTIL_dir_t;
+
+UTIL_STATIC void UTIL_closeDir(UTIL_dir_t* dir)
+{
+    UTIL_dir_t const asGiven = UTIL_DIR_AS_GIVEN;
+#if UTIL_HAS_OPENAT
+    if (dir->fd != AT_FDCWD) close(dir->fd);
+#endif
+    *dir = asGiven;
+}
+
+/* UTIL_openDir() :
+ * @dir : directory of the previous file (initially UTIL_DIR_AS_GIVEN) : kept for a file of the same directory, closed otherwise
+ * @rootLength : 0 : @fileName is resolved as given ;
+ *               otherwise, length of the leading part of @fileName naming its root, followed by '/' (see UTIL_createFileList())
+ * @return : 0 on success, -1 on failure (errno set ; @dir then resolves names as given) */
+UTIL_STATIC int UTIL_openDir(UTIL_dir_t* dir, const char* fileName, size_t rootLength)
+{
+#if UTIL_HAS_OPENAT
+    size_t const prefix = rootLength ? (size_t)(strrchr(fileName, '/') + 1 - fileName) : 0;   /* up to the last '/' */
+    if (prefix && (prefix == dir->prefix) && (rootLength == dir->rootLength) && !memcmp(fileName, dir->name, prefix))
+        return 0;   /* same directory as the previous file */
+    UTIL_closeDir(dir);
+    if (prefix) {
+        char* const path = (char*)malloc(prefix);
+        size_t pos;
+        int fd, err;
+        assert(fileName[rootLength] == '/');
+        if (path == NULL) { errno = ENOMEM; return -1; }
+        memcpy(path, fileName, prefix);
+        for (pos = rootLength; pos < prefix; pos++)   /* splits directories below the root */
+            if (path[pos] == '/') path[pos] = '\0';
+        fd = open(path, O_RDONLY | O_DIRECTORY);   /* root, given by the user : links followed */
+        err = errno;
+        for (pos = rootLength + 1; (fd >= 0) && (pos < prefix); pos += strlen(path + pos) + 1) {
+            if (path[pos] != '\0') {   /* skips empty names (ex: "a//b") */
+                int const subDir = openat(fd, path + pos, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+                err = errno;
+                close(fd);
+                fd = subDir;
+        }   }
+        free(path);
+        if (fd < 0) { errno = err; return -1; }
+        dir->fd = fd;
+        dir->prefix = prefix;
+        dir->name = fileName;
+        dir->rootLength = rootLength;
+    }
+#else
+    (void)dir; (void)fileName; (void)rootLength;
+#endif
+    return 0;
+}
+
+/* same as open(), remove(), UTIL_getFileStat(), UTIL_isDirectory() and UTIL_isLink(), @name being relative to @dir,
+ * and existence of @name */
+#if PLATFORM_POSIX_VERSION >= 1
+UTIL_STATIC int UTIL_openAt(const UTIL_dir_t* dir, const char* name, int flags, int mode)
+{
+#if UTIL_HAS_OPENAT
+    if (dir->prefix) flags |= O_NOFOLLOW;   /* below a root */
+    return openat(dir->fd, name + dir->prefix, flags, mode);
+#else
+    (void)dir;
+    return open(name, flags, mode);
+#endif
+}
+#endif
+
+UTIL_STATIC int UTIL_removeAt(const UTIL_dir_t* dir, const char* name)
+{
+#if UTIL_HAS_OPENAT
+    return unlinkat(dir->fd, name + dir->prefix, 0);
+#else
+    (void)dir;
+    return remove(name);
+#endif
+}
+
+UTIL_STATIC int UTIL_getFileStatAt(const UTIL_dir_t* dir, const char* name, stat_t* statbuf)
+{
+#if UTIL_HAS_OPENAT
+    return !fstatat(dir->fd, name + dir->prefix, statbuf, 0) && S_ISREG(statbuf->st_mode);
+#else
+    (void)dir;
+    return UTIL_getFileStat(name, statbuf);
+#endif
+}
+
+UTIL_STATIC int UTIL_isDirectoryAt(const UTIL_dir_t* dir, const char* name)
+{
+#if UTIL_HAS_OPENAT
+    struct stat statbuf;
+    return !fstatat(dir->fd, name + dir->prefix, &statbuf, 0) && S_ISDIR(statbuf.st_mode);
+#else
+    (void)dir;
+    return UTIL_isDirectory(name);
+#endif
+}
+
+UTIL_STATIC int UTIL_isLinkAt(const UTIL_dir_t* dir, const char* name)
+{
+#if UTIL_HAS_OPENAT
+    struct stat statbuf;
+    return !fstatat(dir->fd, name + dir->prefix, &statbuf, AT_SYMLINK_NOFOLLOW) && S_ISLNK(statbuf.st_mode);
+#else
+    (void)dir;
+    return UTIL_isLink(name);
+#endif
+}
+
+UTIL_STATIC int UTIL_existsAt(const UTIL_dir_t* dir, const char* name)
+{
+#if UTIL_HAS_OPENAT
+    struct stat statbuf;
+    return !fstatat(dir->fd, name + dir->prefix, &statbuf, 0);
+#else
+    struct UTIL_TYPE_stat statbuf;
+    (void)dir;
+    return !UTIL_stat(name, &statbuf);
+#endif
 }
 
 
