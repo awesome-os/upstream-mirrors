@@ -549,11 +549,13 @@ static int LZ4IO_isSameFile(const UTIL_dir_t* dir, const char* srcFileName, cons
 {
 #if defined(_WIN32)
     (void)dir;
-    return UTIL_sameString(srcFileName, dstFileName);   /* no inode numbers */
+    return !LZ4IO_isStdin(srcFileName) && UTIL_sameString(srcFileName, dstFileName);   /* no inode numbers */
 #else
     stat_t srcStat, dstStat;
-    return UTIL_getFileStatAt(dir, srcFileName, &srcStat)
-        && UTIL_getFileStatAt(dir, dstFileName, &dstStat)
+    int const srcIsFile = LZ4IO_isStdin(srcFileName)
+        ? (UTIL_fstat(UTIL_fileno(stdin), &srcStat) == 0 && UTIL_STAT_MODE_ISREG(srcStat.st_mode))
+        : UTIL_getFileStatAt(dir, srcFileName, &srcStat);
+    return srcIsFile && UTIL_getFileStatAt(dir, dstFileName, &dstStat)
         && (srcStat.st_dev == dstStat.st_dev) && (srcStat.st_ino == dstStat.st_ino);
 #endif
 }
@@ -576,7 +578,7 @@ LZ4IO_openDstFile(const UTIL_dir_t* dir, const char* dstFileName, const LZ4IO_pr
         f = stdout;
         SET_BINARY_MODE(stdout);
     } else {
-        if (srcFileName != NULL && !LZ4IO_isStdin(srcFileName) && LZ4IO_isSameFile(dir, srcFileName, dstFileName)) {
+        if (srcFileName != NULL && LZ4IO_isSameFile(dir, srcFileName, dstFileName)) {
             DISPLAYLEVEL(1, "%s: input and output are the same file; not overwritten \n", dstFileName);
             return NULL;
         }
@@ -650,6 +652,7 @@ static void LZ4IO_waitJobs(TPool* tPool, TPool* wPool)
 typedef struct {
     void* buf;
     size_t size;
+    size_t inSize;
     unsigned long long rank;
 } BufferDesc;
 
@@ -657,7 +660,7 @@ typedef struct {
     unsigned long long expectedRank;
     BufferDesc* buffers;
     size_t capacity;
-    size_t blockSize;
+    unsigned long long totalInSize;
     unsigned long long totalCSize;
 } WriteRegister;
 
@@ -669,11 +672,10 @@ static void WR_destroy(WriteRegister* wr)
 #define WR_INITIAL_BUFFER_POOL_SIZE 16
 /* Note: WR_init() can fail (allocation)
  * check that wr->buffers!= NULL for success */
-static WriteRegister WR_init(size_t blockSize)
+static WriteRegister WR_init(void)
 {
     WriteRegister wr = { 0, NULL, WR_INITIAL_BUFFER_POOL_SIZE, 0, 0 };
     wr.buffers = (BufferDesc*)calloc(1, WR_INITIAL_BUFFER_POOL_SIZE * sizeof(BufferDesc));
-    wr.blockSize = blockSize;
     return wr;
 }
 
@@ -755,7 +757,7 @@ static void WR_removeBuffID(WriteRegister* wr, unsigned long long id)
         if (wr->buffers[n].buf == NULL)
             return;
     }
-    {   BufferDesc const nullBd = { NULL, 0, 0 };
+    {   BufferDesc const nullBd = { NULL, 0, 0, 0 };
         wr->buffers[wr->capacity-1] = nullBd;
     }
 }
@@ -764,6 +766,7 @@ typedef struct {
     WriteRegister* wr;
     void* cBuf;
     size_t cSize;
+    size_t inSize;
     unsigned long long blockNb;
     FILE* out;
 } WriteJobDesc;
@@ -781,6 +784,7 @@ static void LZ4IO_checkWriteOrder(void* arg)
 {
     WriteJobDesc* const wjd = (WriteJobDesc*)arg;
     size_t const cSize = wjd->cSize;
+    size_t const inSize = wjd->inSize;
     WriteRegister* const wr = wjd->wr;
 
     if (wjd->blockNb != wr->expectedRank) {
@@ -788,6 +792,7 @@ static void LZ4IO_checkWriteOrder(void* arg)
         BufferDesc bd;
         bd.buf = wjd->cBuf;
         bd.size = wjd->cSize;
+        bd.inSize = wjd->inSize;
         bd.rank = wjd->blockNb;
         WR_addBufDesc(wr, &bd);
         free(wjd);  /* because wjd is pod */
@@ -798,26 +803,27 @@ static void LZ4IO_checkWriteOrder(void* arg)
     {   BufferDesc bd;
         bd.buf = wjd->cBuf;
         bd.size = wjd->cSize;
+        bd.inSize = wjd->inSize;
         bd.rank = wjd->blockNb;
         LZ4IO_writeBuffer(bd, wjd->out);
     }
     wr->expectedRank++;
+    wr->totalInSize += inSize;
     wr->totalCSize += cSize;
     free(wjd->cBuf);
     /* and check for more blocks, previously saved */
     while (WR_isPresent(wr, wr->expectedRank)) {
         BufferDesc const bd = WR_getBufID(wr, wr->expectedRank);
         LZ4IO_writeBuffer(bd, wjd->out);
+        wr->totalInSize += bd.inSize;
         wr->totalCSize += bd.size;
         WR_removeBuffID(wr, wr->expectedRank);
         wr->expectedRank++;
     }
     free(wjd);  /* because wjd is pod */
-    {   unsigned long long const processedSize = (unsigned long long)(wr->expectedRank-1) * wr->blockSize;
-        DISPLAYUPDATE(2, "\rRead : %u MiB   ==> %.2f%%   ",
-                (unsigned)(processedSize >> 20),
-                (double)wr->totalCSize / (double)processedSize * 100.);
-    }
+    DISPLAYUPDATE(2, "\rRead : %u MiB   ==> %.2f%%   ",
+            (unsigned)(wr->totalInSize >> 20),
+            (double)wr->totalCSize / (double)(wr->totalInSize + !wr->totalInSize) * 100.);
 }
 
 typedef size_t (*compress_f)(
@@ -859,6 +865,7 @@ static void LZ4IO_compressChunk(void* arg)
             }
             wjd->cBuf = out_buff;
             wjd->cSize = (size_t)cSize;
+            wjd->inSize = cjd->inSize;
             wjd->blockNb = cjd->blockNb;
             wjd->out = cjd->fout;
             wjd->wr = cjd->wr;
@@ -1133,7 +1140,7 @@ static int LZ4IO_compressLegacy_internal(unsigned long long* readSize,
     FILE* foutput = NULL;
     TPool* tPool = NULL;
     TPool* const wPool = TPool_create(1, 4);
-    WriteRegister wr = WR_init(LEGACY_BLOCKSIZE);
+    WriteRegister wr = WR_init();
     LZ4IO_srcState_t srcState;
 
     /* Init & checks */
@@ -1418,8 +1425,8 @@ size_t LZ4IO_framePreferences(const LZ4IO_prefs_t* io_prefs, LZ4F_preferences_t*
 /* size of liblz4 compression jobs (see LZ4F_MT_JOBSIZE) : a whole nb of blocks, or a single block when larger */
 static size_t LZ4IO_jobSize(const LZ4F_preferences_t* prefs)
 {
-    size_t const bs = LZ4F_getBlockSize(prefs->frameInfo.blockSizeID);
-    size_t const blockSize = LZ4F_isError(bs) ? 4 MB : bs;
+    size_t const blockSize = LZ4F_getBlockSize(prefs->frameInfo.blockSizeID);
+    assert(!LZ4F_isError(blockSize));
     if (blockSize >= LZ4F_MT_JOBSIZE) return blockSize;
     return (LZ4F_MT_JOBSIZE / blockSize) * blockSize;
 }
@@ -2297,6 +2304,9 @@ LZ4IO_decodeMozLZ4(FILE* finput, FILE* foutput, const LZ4IO_prefs_t* prefs)
 }
 
 
+typedef struct LZ4IO_dMT_s LZ4IO_dMT_t;
+static void LZ4IO_freeDMT(LZ4IO_dMT_t* mt);
+
 typedef struct {
     void*  srcBuffer;
     size_t srcBufferSize;
@@ -2306,6 +2316,7 @@ typedef struct {
     LZ4F_decompressionContext_t dCtx;
     void*  dictBuffer;
     size_t dictBufferSize;
+    LZ4IO_dMT_t* mt;   /* multi-threaded pipeline, allocated on first large input and reused across files */
 } dRess_t;
 
 static void LZ4IO_loadDDict(dRess_t* ress, const LZ4IO_prefs_t* const prefs)
@@ -2328,9 +2339,6 @@ static dRess_t LZ4IO_createDResources(const LZ4IO_prefs_t* const prefs)
     /* init */
     LZ4F_errorCode_t const errorCode = LZ4F_createDecompressionContext(&ress.dCtx, LZ4F_VERSION);
     if (LZ4F_isError(errorCode)) END_PROCESS(60, "Can't create LZ4F context : %s", LZ4F_getErrorName(errorCode));
-#if LZ4IO_MULTITHREAD
-    LZ4F_setProgressiveDecoding(ress.dCtx, 1);   /* first block decoded as it arrives : see INBUFF_FIRST_READS */
-#endif
 
     /* Allocate Memory */
     ress.srcBufferSize = LZ4IO_dBufferSize;
@@ -2342,6 +2350,7 @@ static dRess_t LZ4IO_createDResources(const LZ4IO_prefs_t* const prefs)
     LZ4IO_loadDDict(&ress, prefs);
 
     ress.dstFile = NULL;
+    ress.mt = NULL;
     return ress;
 }
 
@@ -2349,9 +2358,80 @@ static void LZ4IO_freeDResources(dRess_t ress)
 {
     LZ4F_errorCode_t errorCode = LZ4F_freeDecompressionContext(ress.dCtx);
     if (LZ4F_isError(errorCode)) END_PROCESS(69, "Error : can't free LZ4F context resource : %s", LZ4F_getErrorName(errorCode));
+    LZ4IO_freeDMT(ress.mt);
     free(ress.srcBuffer);
     free(ress.dstBuffer);
     free(ress.dictBuffer);
+}
+
+static unsigned long long
+LZ4IO_decompressLZ4F_singleThread(dRess_t* ress,
+                                  FILE* const srcFile, FILE* const dstFile,
+                                  const LZ4IO_prefs_t* const prefs)
+{
+    unsigned long long filesize = 0;
+    LZ4F_errorCode_t nextToLoad;
+    unsigned storedSkips = 0;
+    LZ4F_decompressOptions_t dOpt;
+    memset(&dOpt, 0, sizeof(dOpt));
+    dOpt.skipChecksums = prefs->skipChecksums;   /* --no-frame-crc, --no-crc */
+
+    /* Init feed with magic number (already consumed from FILE* sFile) */
+    {   size_t inSize = MAGICNUMBER_SIZE;
+        size_t outSize= 0;
+        LZ4IO_writeLE32(ress->srcBuffer, LZ4IO_MAGICNUMBER);
+        nextToLoad = LZ4F_decompress_usingDict(ress->dCtx,
+                            ress->dstBuffer, &outSize,
+                            ress->srcBuffer, &inSize,
+                            ress->dictBuffer, ress->dictBufferSize,
+                            &dOpt);  /* set it once, it's enough : this function decodes a single frame */
+        if (LZ4F_isError(nextToLoad))
+            END_PROCESS(62, "Header error : %s", LZ4F_getErrorName(nextToLoad));
+    }
+
+    /* Main Loop */
+    for (;nextToLoad;) {
+        size_t readSize;
+        size_t pos = 0;
+        size_t decodedBytes = ress->dstBufferSize;
+
+        /* Read input */
+        if (nextToLoad > ress->srcBufferSize) nextToLoad = ress->srcBufferSize;
+        readSize = fread(ress->srcBuffer, 1, nextToLoad, srcFile);
+        if (!readSize) break;   /* reached end of file or stream */
+
+        while ((pos < readSize) || (decodedBytes == ress->dstBufferSize)) {  /* still to read, or still to flush */
+            /* Decode Input (at least partially) */
+            size_t remaining = readSize - pos;
+            decodedBytes = ress->dstBufferSize;
+            nextToLoad = LZ4F_decompress_usingDict(ress->dCtx,
+                                    ress->dstBuffer, &decodedBytes,
+                                    (char*)(ress->srcBuffer)+pos, &remaining,
+                                    ress->dictBuffer, ress->dictBufferSize,
+                                    NULL);
+            if (LZ4F_isError(nextToLoad))
+                END_PROCESS(66, "Decompression error : %s", LZ4F_getErrorName(nextToLoad));
+            pos += remaining;
+
+            /* Write Block */
+            if (decodedBytes) {
+                if (!prefs->testMode)
+                    storedSkips = LZ4IO_fwriteSparse(dstFile, ress->dstBuffer, decodedBytes, prefs->sparseFileSupport, storedSkips, NULL);
+                filesize += decodedBytes;
+                DISPLAYUPDATE(2, "\rDecompressed : %u MiB  ", (unsigned)(filesize>>20));
+            }
+
+            if (!nextToLoad) break;
+        }
+    }
+    /* can be out because readSize == 0, which could be an fread() error */
+    if (ferror(srcFile)) END_PROCESS(67, "Read error");
+
+    if (!prefs->testMode) LZ4IO_fwriteSparseEnd(dstFile, storedSkips);
+    if (nextToLoad!=0)
+        END_PROCESS(68, "Unfinished stream (nextToLoad=%u)", (unsigned)nextToLoad);
+
+    return filesize;
 }
 
 
@@ -2632,17 +2712,77 @@ static void LZ4IO_decompressLZ4FChunk(void* arg)
     free(lz4fc);
 }
 
+#define NB_BUFFSETS 4 /* 1 being read, 1 being processed, 1 being written, 1 being queued */
+#define INBUFF_ALIGN 4096
+
+/* Persistent multi-threaded decompression pipeline stored in dRess_t,
+ * lazily allocated on the first large input and reused across files. */
+struct LZ4IO_dMT_s {
+    TPool* tPool;
+    TPool* wPool;
+    BufferPool* bp;
+    /* Each byte of input is stored at an address equal to its input position, modulo INBUFF_ALIGN (a page),
+     * and reads end at multiples of their size : stdio reads straight into the input buffers,
+     * and the kernel copies input from page cache (or pipe) pages to the same offsets in memory
+     * (copies to 1 to 15 bytes after their source, modulo 4096, are slow on Zen 3 and Zen 4) */
+    void* inBuffsMem;
+    char* inBuffs;   /* page-aligned start in inBuffsMem */
+    LZ4IO_frameCheck_t fc;
+};
+
 /* waits for decoding jobs, which submit hashing and writing jobs, then for them : see LZ4IO_waitJobs() */
-static void LZ4IO_waitLZ4FJobs(TPool* tPool, const LZ4IO_frameCheck_t* fc, TPool* wPool)
+static void LZ4IO_waitLZ4FJobs(const LZ4IO_dMT_t* mt)
 {
-    TPool_jobsCompleted(tPool);
-    if (fc->hPool) TPool_jobsCompleted(fc->hPool);
-    LZ4IO_waitJobs(tPool, wPool);
+    TPool_jobsCompleted(mt->tPool);
+    if (mt->fc.hPool) TPool_jobsCompleted(mt->fc.hPool);
+    LZ4IO_waitJobs(mt->tPool, mt->wPool);
+}
+
+static void LZ4IO_freeDMT(LZ4IO_dMT_t* mt)
+{
+    if (mt == NULL) return;
+    free(mt->inBuffsMem);
+    LZ4IO_freeBufferPool(mt->bp);
+    TPool_free(mt->fc.hPool);
+    XXH32_freeState(mt->fc.xxh);
+    TPool_free(mt->wPool);
+    TPool_free(mt->tPool);
+    free(mt);
+}
+
+static LZ4IO_dMT_t* LZ4IO_getDMT(dRess_t* ress, const LZ4IO_prefs_t* prefs)
+{
+    LZ4IO_dMT_t* mt;
+    if (ress->mt != NULL) return ress->mt;
+
+    mt = (LZ4IO_dMT_t*)calloc(1, sizeof(*mt));
+    if (mt == NULL)
+        END_PROCESS(23, "Allocation error : can't allocate decompression pipeline");
+    mt->tPool = TPool_create(1, 1);
+    mt->wPool = TPool_create(1, OUTBUFF_QUEUE);
+    mt->bp = LZ4IO_createBufferPool(OUTBUFF_SIZE);
+    mt->inBuffsMem = malloc((size_t)NB_BUFFSETS * INBUFF_SIZE + INBUFF_ALIGN);
+    if (mt->tPool == NULL || mt->wPool == NULL || mt->bp == NULL)
+        END_PROCESS(22, "threadpool creation error ");
+    if (mt->inBuffsMem == NULL)
+        END_PROCESS(23, "Allocation error : can't allocate input buffers");
+    mt->inBuffs = (char*)mt->inBuffsMem + (INBUFF_ALIGN - ((size_t)mt->inBuffsMem % INBUFF_ALIGN));
+
+    mt->fc.hashAllowed = (prefs->skipChecksums == LZ4F_verifyChecksums) || (prefs->skipChecksums == LZ4F_skipBlockChecksums);
+    mt->fc.skipBlockChecksums = (prefs->skipChecksums == LZ4F_skipAllChecksums) || (prefs->skipChecksums == LZ4F_skipBlockChecksums);
+    if (mt->fc.hashAllowed) {
+        mt->fc.xxh = XXH32_createState();
+        if (mt->fc.xxh == NULL)
+            END_PROCESS(23, "Allocation error : can't allocate checksum state");
+    }
+    ress->mt = mt;
+    return mt;
 }
 
 static unsigned long long
-LZ4IO_decompressLZ4F(dRess_t ress,
+LZ4IO_decompressLZ4F(dRess_t* ress,
                      FILE* const srcFile, FILE* const dstFile,
+                     U64 srcFileSize,
                      const LZ4IO_prefs_t* const prefs)
 {
     unsigned long long filesize = 0;
@@ -2650,48 +2790,31 @@ LZ4IO_decompressLZ4F(dRess_t ress,
     LZ4F_errorCode_t lastStatus = 1;
     unsigned storedSkips = 0;
     int writeError = 0;   /* employed by the writing thread */
-    TPool* const tPool = TPool_create(1, 1);
-    TPool* const wPool = TPool_create(1, OUTBUFF_QUEUE);
-    BufferPool* const bp = LZ4IO_createBufferPool(OUTBUFF_SIZE);
-    LZ4IO_frameCheck_t fc;
-#define NB_BUFFSETS 4 /* 1 being read, 1 being processed, 1 being written, 1 being queued */
-#define INBUFF_ALIGN 4096
-    /* Each byte of input is stored at an address equal to its input position, modulo INBUFF_ALIGN (a page),
-     * and reads end at multiples of their size : stdio reads straight into the input buffers,
-     * and the kernel copies input from page cache (or pipe) pages to the same offsets in memory
-     * (copies to 1 to 15 bytes after their source, modulo 4096, are slow on Zen 3 and Zen 4) */
-    void* const inBuffsMem = malloc((size_t)NB_BUFFSETS * INBUFF_SIZE + INBUFF_ALIGN);
-    char* inBuffs[NB_BUFFSETS];   /* in inBuffsMem, at page boundaries */
+    LZ4IO_dMT_t* mt;
     int bSetNb;
     size_t firstReads = MAGICNUMBER_SIZE;   /* input read so far, magic number included, up to INBUFF_SIZE : see INBUFF_FIRST_READS */
 
-    /* checks */
-    if (tPool == NULL || wPool == NULL || bp==NULL)
-        END_PROCESS(22, "threadpool creation error ");
-    if (inBuffsMem == NULL)
-        END_PROCESS(23, "Allocation error : can't allocate input buffers");
-
-    memset(&fc, 0, sizeof(fc));
-    fc.hashAllowed = (prefs->skipChecksums == LZ4F_verifyChecksums) || (prefs->skipChecksums == LZ4F_skipBlockChecksums);
-    fc.skipBlockChecksums = (prefs->skipChecksums == LZ4F_skipAllChecksums) || (prefs->skipChecksums == LZ4F_skipBlockChecksums);
-    if (fc.hashAllowed) {
-        fc.xxh = XXH32_createState();
-        if (fc.xxh == NULL) END_PROCESS(23, "Allocation error : can't allocate checksum state");
+    /* Small regular files fit in a single initial read :
+     * decode synchronously to avoid thread synchronization and MT buffer allocation. */
+    if (srcFileSize > 0 && srcFileSize <= INBUFF_FIRST_READS) {
+        LZ4F_setProgressiveDecoding(ress->dCtx, 0);
+        return LZ4IO_decompressLZ4F_singleThread(ress, srcFile, dstFile, prefs);
     }
+    LZ4F_setProgressiveDecoding(ress->dCtx, 1);   /* first block decoded as it arrives : see INBUFF_FIRST_READS */
 
-    {   char* const start = (char*)inBuffsMem + (INBUFF_ALIGN - ((size_t)inBuffsMem % INBUFF_ALIGN));
-        for (bSetNb=0; bSetNb<NB_BUFFSETS; bSetNb++)
-            inBuffs[bSetNb] = start + (size_t)bSetNb * INBUFF_SIZE;
-    }
+    mt = LZ4IO_getDMT(ress, prefs);
+    mt->fc.frameKnown = 0;
+    mt->fc.hashing = 0;
+    mt->fc.hashStart = 0;
 
     /* Init feed with magic number (already consumed from FILE* sFile) */
     {   size_t inSize = MAGICNUMBER_SIZE;
         size_t outSize= 0;
-        LZ4IO_writeLE32(ress.srcBuffer, LZ4IO_MAGICNUMBER);
-        nextToLoad = LZ4F_decompress_usingDict(ress.dCtx,
-                            ress.dstBuffer, &outSize,
-                            ress.srcBuffer, &inSize,
-                            ress.dictBuffer, ress.dictBufferSize,
+        LZ4IO_writeLE32(ress->srcBuffer, LZ4IO_MAGICNUMBER);
+        nextToLoad = LZ4F_decompress_usingDict(ress->dCtx,
+                            ress->dstBuffer, &outSize,
+                            ress->srcBuffer, &inSize,
+                            ress->dictBuffer, ress->dictBufferSize,
                             NULL);  /* options set at every invocation : see LZ4IO_decompressLZ4FChunk() */
         if (LZ4F_isError(nextToLoad))
             END_PROCESS(23, "Header error : %s", LZ4F_getErrorName(nextToLoad));
@@ -2701,7 +2824,7 @@ LZ4IO_decompressLZ4F(dRess_t ress,
     assert(nextToLoad);
     for (bSetNb = 0; ; bSetNb = (bSetNb+1) % NB_BUFFSETS) {
         size_t const toRead = (firstReads < INBUFF_SIZE) ? INBUFF_FIRST_READS - (firstReads % INBUFF_FIRST_READS) : INBUFF_SIZE;   /* reads end at multiples of their size */
-        char* const inBuff = inBuffs[bSetNb] + (firstReads % INBUFF_ALIGN);   /* offset of the input position : the first read follows the magic number */
+        char* const inBuff = mt->inBuffs + (size_t)bSetNb * INBUFF_SIZE + (firstReads % INBUFF_ALIGN);   /* offset of the input position : the first read follows the magic number */
         size_t readSize;
 
         if (TPool_jobError()) break;
@@ -2710,35 +2833,35 @@ LZ4IO_decompressLZ4F(dRess_t ress,
         readSize = fread(inBuff, 1, toRead, srcFile);
         if (firstReads < INBUFF_SIZE) firstReads += readSize;
         if (ferror(srcFile)) {
-            LZ4IO_waitLZ4FJobs(tPool, &fc, wPool);
+            LZ4IO_waitLZ4FJobs(mt);
             END_PROCESS(26, "Read error");
         }
 
         /* push to decoding thread */
         {   LZ4FChunk* const lbi = (LZ4FChunk*)malloc(sizeof(*lbi));
             if (lbi==NULL) {
-                LZ4IO_waitLZ4FJobs(tPool, &fc, wPool);
+                LZ4IO_waitLZ4FJobs(mt);
                 END_PROCESS(25, "Allocation error : not enough memory to allocate job descriptor");
             }
-            lbi->dctx = ress.dCtx;
+            lbi->dctx = ress->dCtx;
             lbi->inBuffer = inBuff;
             lbi->inSize = readSize;
-            lbi->dictBuffer = ress.dictBuffer;
-            lbi->dictBufferSize = ress.dictBufferSize;
-            lbi->bp = bp;
-            lbi->wPool = wPool;
+            lbi->dictBuffer = ress->dictBuffer;
+            lbi->dictBufferSize = ress->dictBufferSize;
+            lbi->bp = mt->bp;
+            lbi->wPool = mt->wPool;
             lbi->totalSize = &filesize;
             lbi->lastStatus = &lastStatus;
             lbi->foutput = dstFile;
             lbi->sparseEnable = prefs->sparseFileSupport;
             lbi->storedSkips = &storedSkips;
             lbi->writeError = &writeError;
-            lbi->fc = &fc;
-            TPool_submitJob(tPool, LZ4IO_decompressLZ4FChunk, lbi);
+            lbi->fc = &mt->fc;
+            TPool_submitJob(mt->tPool, LZ4IO_decompressLZ4FChunk, lbi);
         }
         if (readSize < toRead) break;   /* likely reached end of stream */
     }
-    LZ4IO_waitLZ4FJobs(tPool, &fc, wPool);
+    LZ4IO_waitLZ4FJobs(mt);
     assert(feof(srcFile));
 
     /* flush */
@@ -2747,87 +2870,21 @@ LZ4IO_decompressLZ4F(dRess_t ress,
     }
     if (!prefs->testMode) LZ4IO_fwriteSparseEnd(dstFile, storedSkips);
 
-    /* Clean */
-    free(inBuffsMem);
-    LZ4IO_freeBufferPool(bp);
-    TPool_free(fc.hPool);
-    XXH32_freeState(fc.xxh);
-    TPool_free(wPool);
-    TPool_free(tPool);
-
     return filesize;
 }
 
 #else
 
+static void LZ4IO_freeDMT(LZ4IO_dMT_t* mt) { (void)mt; }
+
 static unsigned long long
-LZ4IO_decompressLZ4F(dRess_t ress,
+LZ4IO_decompressLZ4F(dRess_t* ress,
                      FILE* const srcFile, FILE* const dstFile,
+                     U64 srcFileSize,
                      const LZ4IO_prefs_t* const prefs)
 {
-    unsigned long long filesize = 0;
-    LZ4F_errorCode_t nextToLoad;
-    unsigned storedSkips = 0;
-    LZ4F_decompressOptions_t dOpt;
-    memset(&dOpt, 0, sizeof(dOpt));
-    dOpt.skipChecksums = prefs->skipChecksums;   /* --no-frame-crc, --no-crc */
-
-    /* Init feed with magic number (already consumed from FILE* sFile) */
-    {   size_t inSize = MAGICNUMBER_SIZE;
-        size_t outSize= 0;
-        LZ4IO_writeLE32(ress.srcBuffer, LZ4IO_MAGICNUMBER);
-        nextToLoad = LZ4F_decompress_usingDict(ress.dCtx,
-                            ress.dstBuffer, &outSize,
-                            ress.srcBuffer, &inSize,
-                            ress.dictBuffer, ress.dictBufferSize,
-                            &dOpt);  /* set it once, it's enough : this function decodes a single frame */
-        if (LZ4F_isError(nextToLoad))
-            END_PROCESS(62, "Header error : %s", LZ4F_getErrorName(nextToLoad));
-    }
-
-    /* Main Loop */
-    for (;nextToLoad;) {
-        size_t readSize;
-        size_t pos = 0;
-        size_t decodedBytes = ress.dstBufferSize;
-
-        /* Read input */
-        if (nextToLoad > ress.srcBufferSize) nextToLoad = ress.srcBufferSize;
-        readSize = fread(ress.srcBuffer, 1, nextToLoad, srcFile);
-        if (!readSize) break;   /* reached end of file or stream */
-
-        while ((pos < readSize) || (decodedBytes == ress.dstBufferSize)) {  /* still to read, or still to flush */
-            /* Decode Input (at least partially) */
-            size_t remaining = readSize - pos;
-            decodedBytes = ress.dstBufferSize;
-            nextToLoad = LZ4F_decompress_usingDict(ress.dCtx,
-                                    ress.dstBuffer, &decodedBytes,
-                                    (char*)(ress.srcBuffer)+pos, &remaining,
-                                    ress.dictBuffer, ress.dictBufferSize,
-                                    NULL);
-            if (LZ4F_isError(nextToLoad))
-                END_PROCESS(66, "Decompression error : %s", LZ4F_getErrorName(nextToLoad));
-            pos += remaining;
-
-            /* Write Block */
-            if (decodedBytes) {
-                if (!prefs->testMode)
-                    storedSkips = LZ4IO_fwriteSparse(dstFile, ress.dstBuffer, decodedBytes, prefs->sparseFileSupport, storedSkips, NULL);
-                filesize += decodedBytes;
-                DISPLAYUPDATE(2, "\rDecompressed : %u MiB  ", (unsigned)(filesize>>20));
-            }
-
-            if (!nextToLoad) break;
-        }
-    }
-    /* can be out because readSize == 0, which could be an fread() error */
-    if (ferror(srcFile)) END_PROCESS(67, "Read error");
-
-    if (!prefs->testMode) LZ4IO_fwriteSparseEnd(dstFile, storedSkips);
-    if (nextToLoad!=0)
-        END_PROCESS(68, "Unfinished stream (nextToLoad=%u)", (unsigned)nextToLoad);
-
-    return filesize;
+    (void)srcFileSize;
+    return LZ4IO_decompressLZ4F_singleThread(ress, srcFile, dstFile, prefs);
 }
 
 #endif /* LZ4IO_MULTITHREAD */
@@ -2908,9 +2965,10 @@ static int fseek_u32(FILE *fp, unsigned offset, int where)
 #define DECODING_ERROR ((unsigned long long)-2)
 /* @firstFrame : at the beginning of the input file */
 static unsigned long long
-selectDecoder(dRess_t ress,
+selectDecoder(dRess_t* ress,
               FILE* finput, FILE* foutput,
               int firstFrame,
+              U64 srcFileSize,
               const LZ4IO_prefs_t* const prefs)
 {
     unsigned char MNstore[MOZLZ4_MAGIC_SIZE];   /* large enough for any magic number */
@@ -2925,8 +2983,11 @@ selectDecoder(dRess_t ress,
         size_t const nbReadBytes = fread(MNstore, 1, MAGICNUMBER_SIZE, finput);
         if (ferror(finput)) END_PROCESS(41, "Read error : ferror");
         if (nbReadBytes==0) return ENDOFSTREAM;   /* EOF */
-        if (nbReadBytes != MAGICNUMBER_SIZE)
-          END_PROCESS(40, "Unrecognized header : Magic Number unreadable");
+        if (nbReadBytes != MAGICNUMBER_SIZE) {
+            if (firstFrame && !prefs->testMode && prefs->overwrite && prefs->passThrough)
+                return LZ4IO_passThrough(finput, foutput, MNstore, nbReadBytes, prefs->sparseFileSupport);
+            END_PROCESS(40, "Unrecognized header : Magic Number unreadable");
+        }
         magicNumber = LZ4IO_readLE32(MNstore);   /* Little Endian format */
     }
     if (LZ4IO_isSkippableMagicNumber(magicNumber))
@@ -2946,7 +3007,7 @@ selectDecoder(dRess_t ress,
     switch(magicNumber)
     {
     case LZ4IO_MAGICNUMBER:
-        return LZ4IO_decompressLZ4F(ress, finput, foutput, prefs);
+        return LZ4IO_decompressLZ4F(ress, finput, foutput, srcFileSize, prefs);
     case LEGACY_MAGICNUMBER:
         DISPLAYLEVEL(4, "Detected : Legacy format \n");
         return LZ4IO_decodeLegacyStream(finput, foutput, prefs);
@@ -2986,7 +3047,7 @@ selectDecoder(dRess_t ress,
  * @return : 0 on success, 1 on failure */
 static int
 LZ4IO_decompressSrcFile(unsigned long long* outGenSize,
-                        dRess_t ress,
+                        dRess_t* ress,
                         const UTIL_dir_t* dir, const char* input_filename, const char* output_filename,
                         int dstShared,
                         const LZ4IO_prefs_t* const prefs)
@@ -3002,7 +3063,7 @@ LZ4IO_decompressSrcFile(unsigned long long* outGenSize,
     FILE* const finput = LZ4IO_openSrcFile(dir, input_filename, LZ4IO_followSrcLink(output_filename, prefs));
     if (finput==NULL) return 1;
     if (dstShared) {
-        foutput = ress.dstFile;   /* shared destination (stdout, /dev/null) : already open */
+        foutput = ress->dstFile;   /* shared destination (stdout, /dev/null) : already open */
     } else {
         foutput = LZ4IO_openDstFile(dir, output_filename, prefs, input_filename);
         if (foutput==NULL) { fclose(finput); return 1; }
@@ -3010,14 +3071,16 @@ LZ4IO_decompressSrcFile(unsigned long long* outGenSize,
     }
     assert(foutput != NULL);
     srcState = LZ4IO_getSrcState(finput);
+    {   U64 const srcFileSize = (srcState.valid && srcState.st.st_size > 0) ? (U64)srcState.st.st_size : 0;
 
-    /* Loop over multiple streams */
-    for ( ; ; firstFrame = 0) {  /* endless loop, see break condition */
-        unsigned long long const decodedSize =
-                        selectDecoder(ress, finput, foutput, firstFrame, prefs);
-        if (decodedSize == ENDOFSTREAM) break;
-        if (decodedSize == DECODING_ERROR) { result=1; break; }
-        filesize += decodedSize;
+        /* Loop over multiple streams */
+        for ( ; ; firstFrame = 0) {  /* endless loop, see break condition */
+            unsigned long long const decodedSize =
+                            selectDecoder(ress, finput, foutput, firstFrame, srcFileSize, prefs);
+            if (decodedSize == ENDOFSTREAM) break;
+            if (decodedSize == DECODING_ERROR) { result=1; break; }
+            filesize += decodedSize;
+        }
     }
 
     LZ4IO_finishFile(finput, &srcState, foutput, dstShared, dir, input_filename, output_filename, !result, prefs);
@@ -3037,12 +3100,12 @@ LZ4IO_decompressSrcFile(unsigned long long* outGenSize,
  */
 int LZ4IO_decompressFilename(const char* input_filename, const char* output_filename, const LZ4IO_prefs_t* prefs)
 {
-    dRess_t const ress = LZ4IO_createDResources(prefs);
+    dRess_t ress = LZ4IO_createDResources(prefs);
     TIME_t const timeStart = TIME_getTime();
     double const cpuStart = cpuTime_sec();
     unsigned long long processed = 0;
 
-    int const errStat = LZ4IO_decompressSrcFile(&processed, ress, &g_namesAsGiven, input_filename, output_filename, 0, prefs);
+    int const errStat = LZ4IO_decompressSrcFile(&processed, &ress, &g_namesAsGiven, input_filename, output_filename, 0, prefs);
     if (!errStat)
         LZ4IO_finalTimeDisplay(timeStart, cpuStart, processed);
     LZ4IO_freeDResources(ress);
@@ -3093,7 +3156,7 @@ int LZ4IO_decompressMultipleFilenames(
             outFileName[ifnSize-suffixSize] = '\0';
         }
         if (LZ4IO_openDir(&dir, inFileNamesTable[i], ifnRootLengths ? ifnRootLengths[i] : 0)) { missingFiles++; continue; }
-        missingFiles += LZ4IO_decompressSrcFile(&processed, ress, &dir, inFileNamesTable[i],
+        missingFiles += LZ4IO_decompressSrcFile(&processed, &ress, &dir, inFileNamesTable[i],
                                 dstShared ? suffix : outFileName, dstShared, prefs);
         totalProcessed += processed;
     }
@@ -3341,7 +3404,15 @@ LZ4IO_getCompressedFileInfo(LZ4IO_cFileInfo_t* cfinfo, const char* input_filenam
                                                     frameInfo.lz4FrameInfo.contentSize,
                                                     ratio);
                                     /* Now we've consumed frameInfo we can use it to store the total contentSize */
-                                    frameInfo.lz4FrameInfo.contentSize += cfinfo->frameSummary.lz4FrameInfo.contentSize;
+                                    if (cfinfo->allContentSize) {
+                                        unsigned long long const sum = frameInfo.lz4FrameInfo.contentSize
+                                                                     + cfinfo->frameSummary.lz4FrameInfo.contentSize;
+                                        if (sum < frameInfo.lz4FrameInfo.contentSize) {
+                                            cfinfo->allContentSize = 0;
+                                        } else {
+                                            frameInfo.lz4FrameInfo.contentSize = sum;
+                                        }
+                                    }
                                 }
                                 else {
                                     if (displayNow) DISPLAYOUT(" %20llu %20s %9s \n", totalBlocksSize + hSize, "-", "-");
@@ -3451,8 +3522,9 @@ int LZ4IO_displayCompressedFilesInfo(const char** inFileNames, size_t ifnIdx)
                     cfinfo.eqBlockTypes ? LZ4IO_blockTypeID(cfinfo.frameSummary.lz4FrameInfo.blockSizeID,
                                                             cfinfo.frameSummary.lz4FrameInfo.blockMode, buffers[0]) : "-",
                     LZ4IO_toHuman((long double)cfinfo.fileSize, buffers[1]),
-                    cfinfo.allContentSize ? LZ4IO_toHuman((long double)cfinfo.frameSummary.lz4FrameInfo.contentSize, buffers[2]) : "-");
-            if (cfinfo.allContentSize) {
+                    (cfinfo.allContentSize && cfinfo.frameSummary.lz4FrameInfo.contentSize)
+                        ? LZ4IO_toHuman((long double)cfinfo.frameSummary.lz4FrameInfo.contentSize, buffers[2]) : "-");
+            if (cfinfo.allContentSize && cfinfo.frameSummary.lz4FrameInfo.contentSize) {
                 double const ratio = (double)cfinfo.fileSize / (double)cfinfo.frameSummary.lz4FrameInfo.contentSize * 100;
                 DISPLAYOUT("%8.2f%%  %s \n", ratio, cfinfo.fileName);
             } else {
@@ -3462,5 +3534,9 @@ int LZ4IO_displayCompressedFilesInfo(const char** inFileNames, size_t ifnIdx)
         }   }  /* if (g_displayLevel < 3) */
     }  /* for (; idx < ifnIdx; idx++) */
 
+    if (fflush(stdout) != 0 || ferror(stdout)) {
+        DISPLAYLEVEL(1, "Write error : cannot write file information\n");
+        return 1;
+    }
     return result;
 }

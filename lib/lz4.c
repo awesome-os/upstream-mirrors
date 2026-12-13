@@ -1315,15 +1315,14 @@ _next_match:
                     ip -= matchCode - newMatchCode;
                     assert(newMatchCode < matchCode);
                     matchCode = newMatchCode;
-                    if (unlikely(ip <= filledIp)) {
-                        /* We have already filled up to filledIp so if ip ends up less than filledIp
-                         * we have positions in the hash table beyond the current position. This is
-                         * a problem if we reuse the hash table. So we have to remove these positions
-                         * from the hash table.
+                    if (unlikely(ip - 1 <= filledIp)) {
+                        /* We have already filled up to filledIp, and _resume queries ip - 1
+                         * (for ctxIndex = prevIndex + 1) as well as ip : remove any position
+                         * >= ip - 1 from the hash table.
                          */
                         const BYTE* ptr;
-                        DEBUGLOG(5, "Clearing %u positions", (U32)(filledIp - ip));
-                        for (ptr = ip; ptr <= filledIp; ++ptr) {
+                        DEBUGLOG(5, "Clearing %u positions", (U32)(filledIp - (ip - 1) + 1));
+                        for (ptr = ip - 1; ptr <= filledIp; ++ptr) {
                             U32 const h = LZ4_hashPosition(ptr, tableType);
                             LZ4_clearHash(h, cctx->hashTable, tableType);
                         }
@@ -1887,7 +1886,7 @@ void LZ4_attach_dictionary(LZ4_stream_t* workingStream, const LZ4_stream_t* dict
          * The reset also adds a 64 KB gap to the indexes, which keeps them at or above the dictionary's :
          * dictDelta = startIndex - dictCtx->currentOffset (see LZ4_compress_generic_validated()) must not wrap.
          */
-        if ((dictCtx->dictSize != 0) && (workingStream->internal_donotuse.currentOffset != 0)) {
+        if (workingStream->internal_donotuse.currentOffset != 0) {
             LZ4_resetStream_fast(workingStream);
         }
         /* If the current offset is zero, we will never look in the
@@ -2390,7 +2389,7 @@ LZ4_decompress_generic(
         if (unlikely(outputSize==0)) {
             /* Empty output buffer */
             if (partialDecoding) return 0;
-            if ((srcSize==1) && (*ip==0)) return 0;   /* empty block */
+            if ((srcSize==1) && ((*ip >> ML_BITS)==0)) return 0;   /* empty block : last token without literals (its matchlength bits are unused) */
             return (srcSize > 1) ? -2 : -1;   /* -2 : output buffer too small */
         }
         if (unlikely(srcSize<=0)) { return -1; }
@@ -2982,12 +2981,17 @@ int LZ4_decompress_safe_continue (LZ4_streamDecode_t* LZ4_streamDecode, const ch
         lz4sd->prefixSize += (size_t)result;
         lz4sd->prefixEnd  += result;
     } else {
-        /* The buffer wraps around, or they're switching to another buffer. */
-        lz4sd->extDictSize = lz4sd->prefixSize;
-        lz4sd->externalDict = lz4sd->prefixEnd - lz4sd->extDictSize;
+        /* The buffer wraps around, or they're switching to another buffer.
+         * Only commit the prefix as external dictionary on success : on error,
+         * the state must keep describing the previous history alone, otherwise
+         * a later rolling call would count it twice (prefix + external dict)
+         * and accept offsets beyond the actual history. */
+        const BYTE* const externalDict = lz4sd->prefixEnd - lz4sd->prefixSize;
         result = LZ4_decompress_safe_forceExtDict(source, dest, compressedSize, maxOutputSize,
-                                                  lz4sd->externalDict, lz4sd->extDictSize);
+                                                  externalDict, lz4sd->prefixSize);
         if (result <= 0) return result;
+        lz4sd->extDictSize = lz4sd->prefixSize;
+        lz4sd->externalDict = externalDict;
         lz4sd->prefixSize = (size_t)result;
         lz4sd->prefixEnd  = (BYTE*)dest + result;
     }
@@ -3023,12 +3027,14 @@ LZ4_decompress_fast_continue (LZ4_streamDecode_t* LZ4_streamDecode,
         lz4sd->prefixSize += (size_t)originalSize;
         lz4sd->prefixEnd  += originalSize;
     } else {
+        /* prefix becomes extDict, committed only on success (see LZ4_decompress_safe_continue) */
+        const BYTE* const externalDict = lz4sd->prefixEnd - lz4sd->prefixSize;
         DEBUGLOG(5, "prefix becomes extDict");
-        lz4sd->extDictSize = lz4sd->prefixSize;
-        lz4sd->externalDict = lz4sd->prefixEnd - lz4sd->extDictSize;
         result = LZ4_decompress_fast_extDict(source, dest, originalSize,
-                                             lz4sd->externalDict, lz4sd->extDictSize);
+                                             externalDict, lz4sd->prefixSize);
         if (result <= 0) return result;
+        lz4sd->extDictSize = lz4sd->prefixSize;
+        lz4sd->externalDict = externalDict;
         lz4sd->prefixSize = (size_t)originalSize;
         lz4sd->prefixEnd  = (BYTE*)dest + originalSize;
     }

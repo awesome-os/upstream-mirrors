@@ -569,15 +569,17 @@ static int BMK_benchCLevel(void* srcBuffer, size_t benchedSize,
 
 /*! BMK_loadFiles() :
     Loads `buffer` with content of files listed within `fileNamesTable`.
-    At most, fills `buffer` entirely */
-static void BMK_loadFiles(void* buffer, size_t bufferSize,
-                          size_t* fileSizes,
-                          const char** fileNamesTable, unsigned nbFiles)
+    At most, fills `buffer` entirely : the last file is then truncated, and the following ones are not loaded.
+ @return : nb of files loaded, with their size in @fileSizes (only these entries are written) */
+static unsigned BMK_loadFiles(void* buffer, size_t bufferSize,
+                              size_t* fileSizes,
+                              const char** fileNamesTable, unsigned nbFiles)
 {
     size_t pos = 0, totalSize = 0;
-    unsigned n;
-    for (n=0; n<nbFiles; n++) {
+    unsigned n, nbLoaded = nbFiles;
+    for (n=0; n<nbLoaded; n++) {
         FILE* f;
+        int lastFile = 0;
         U64 fileSize = UTIL_getFileSize(fileNamesTable[n]);
         if (UTIL_isDirectory(fileNamesTable[n])) {
             DISPLAYLEVEL(2, "Ignoring %s directory...       \n", fileNamesTable[n]);
@@ -589,7 +591,7 @@ static void BMK_loadFiles(void* buffer, size_t bufferSize,
         DISPLAYUPDATE(2, "Loading %s...       \r", fileNamesTable[n]);
         if (fileSize > bufferSize-pos) { /* buffer too small - stop after this file */
             fileSize = bufferSize-pos;
-            nbFiles=n;
+            lastFile = 1;
         }
         { size_t const readSize = fread(((char*)buffer)+pos, 1, (size_t)fileSize, f);
           if (readSize != (size_t)fileSize) END_PROCESS(11, "could not read %s", fileNamesTable[n]);
@@ -597,9 +599,11 @@ static void BMK_loadFiles(void* buffer, size_t bufferSize,
         fileSizes[n] = (size_t)fileSize;
         totalSize += (size_t)fileSize;
         fclose(f);
+        if (lastFile) nbLoaded = n + 1;   /* ends the loop */
     }
 
     if (totalSize == 0) END_PROCESS(12, "no data to bench");
+    return nbLoaded;
 }
 
 static int BMK_benchFileTable(const char** fileNamesTable, unsigned nbFiles,
@@ -630,7 +634,7 @@ static int BMK_benchFileTable(const char** fileNamesTable, unsigned nbFiles,
     if (!srcBuffer) END_PROCESS(12, "not enough memory");
 
     /* Load input buffer */
-    BMK_loadFiles(srcBuffer, benchedSize, fileSizes, fileNamesTable, nbFiles);
+    nbFiles = BMK_loadFiles(srcBuffer, benchedSize, fileSizes, fileNamesTable, nbFiles);
 
     /* Bench */
     snprintf (mfName, sizeof(mfName), " %u files", nbFiles);
@@ -738,7 +742,7 @@ int BMK_benchFiles(const char** fileNamesTable, unsigned nbFiles,
     if (dictFileName) {
         FILE* dictFile = NULL;
         U64 const dictFileSize = UTIL_getFileSize(dictFileName);
-        if (!dictFileSize)
+        if (!UTIL_isRegFile(dictFileName))
             END_PROCESS(25, "Dictionary error : could not stat dictionary file");
         if (g_decodeOnly)
             END_PROCESS(26, "Error : LZ4 Frame decoder mode not compatible with dictionary yet");
@@ -755,7 +759,7 @@ int BMK_benchFiles(const char** fileNamesTable, unsigned nbFiles,
             dictSize = (size_t)dictFileSize;
         }
 
-        dictBuf = (char*)malloc(dictSize);
+        dictBuf = (char*)malloc(dictSize + !dictSize);
         if (!dictBuf) END_PROCESS(25, "Allocation error : not enough memory");
 
         if (fread(dictBuf, 1, dictSize, dictFile) != dictSize)
@@ -774,5 +778,9 @@ int BMK_benchFiles(const char** fileNamesTable, unsigned nbFiles,
     }
 
     free(dictBuf);
+    if (fflush(stdout) != 0 || ferror(stdout)) {
+        DISPLAYLEVEL(1, "Error writing benchmark output\n");
+        benchError = 1;
+    }
     return benchError;
 }

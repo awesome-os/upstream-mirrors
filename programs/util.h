@@ -240,6 +240,7 @@ UTIL_STATIC int UTIL_isRegFD(int fd);
 UTIL_STATIC int UTIL_setFDStat(int fd, const char* filename, const stat_t* statbuf)
 {
     int res = 0;
+    mode_t mode = statbuf->st_mode & 07777;
 
     if (!UTIL_isRegFD(fd))
         return -1;
@@ -260,8 +261,12 @@ UTIL_STATIC int UTIL_setFDStat(int fd, const char* filename, const stat_t* statb
 #endif
     }
 
-    res += fchown(fd, statbuf->st_uid, statbuf->st_gid);  /* Copy ownership */
-    res += fchmod(fd, statbuf->st_mode & 07777);  /* Copy file permissions */
+    {   int const chownResult = fchown(fd, statbuf->st_uid, statbuf->st_gid);  /* Copy ownership */
+        res += chownResult;
+        if (chownResult != 0)
+            mode &= (mode_t)~(S_ISUID | S_ISGID);  /* another owner : the bits would give its identity, not the source's */
+    }
+    res += fchmod(fd, mode);  /* Copy file permissions */
 
     errno = 0;
     return -res; /* number of errors is returned */
@@ -284,10 +289,16 @@ UTIL_STATIC int UTIL_setFileStat(const char* filename, const stat_t* statbuf)
     }
 
 #if !defined(_WIN32)
-    res += chown(filename, statbuf->st_uid, statbuf->st_gid);  /* Copy ownership */
-#endif
-
+    {   mode_t mode = statbuf->st_mode & 07777;
+        int const chownResult = chown(filename, statbuf->st_uid, statbuf->st_gid);  /* Copy ownership */
+        res += chownResult;
+        if (chownResult != 0)
+            mode &= (mode_t)~(S_ISUID | S_ISGID);  /* another owner : the bits would give its identity, not the source's */
+        res += chmod(filename, mode);  /* Copy file permissions */
+    }
+#else
     res += chmod(filename, statbuf->st_mode & 07777);  /* Copy file permissions */
+#endif
 
     errno = 0;
     return -res; /* number of errors is returned */
@@ -448,7 +459,10 @@ UTIL_STATIC int UTIL_prepareFileList(const char* dirName, char** bufStart, size_
 
     do {
         size_t pathLength;
-        int const fnameLength = (int)strlen(cFile.cFileName);
+        int fnameLength;
+        if (strcmp (cFile.cFileName, "..") == 0 ||
+            strcmp (cFile.cFileName, ".") == 0) continue;
+        fnameLength = (int)strlen(cFile.cFileName);
         path = (char*) malloc(dirLength + fnameLength + 2);
         if (!path) { FindClose(hFile); free(*bufStart); *bufStart = NULL; return 0; }
         memcpy(path, dirName, dirLength);
@@ -460,9 +474,6 @@ UTIL_STATIC int UTIL_prepareFileList(const char* dirName, char** bufStart, size_
             /* not followed : it may lead outside of the listed directory, or back to one being listed */
             fprintf(stderr, "Warning : %s is a symbolic link, ignoring\n", path);
         } else if (cFile.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-            if (strcmp (cFile.cFileName, "..") == 0 ||
-                strcmp (cFile.cFileName, ".") == 0) continue;
-
             nbFiles += UTIL_prepareFileList(path, bufStart, pos, bufEnd, listingError);  /* Recursively call "UTIL_prepareFileList" with the new path. */
             if (*bufStart == NULL) { free(path); FindClose(hFile); return 0; }
         }

@@ -219,11 +219,13 @@ static int usage_longhelp(const char* exeName)
     DISPLAYOUT( "          '%s', or '-' for standard output (pipe mode)\n", stdoutmark);
     DISPLAYOUT( "          '%s' to discard output (test mode) \n", NULL_OUTPUT);
     DISPLAYOUT( "[output] can be left empty. In this case, it receives the following value :\n");
-    DISPLAYOUT( "          - if stdout is not the console, then [output] = stdout \n");
-    DISPLAYOUT( "          - if stdout is console : \n");
+    DISPLAYOUT( "          - with stdin input, output to stdout \n");
+    DISPLAYOUT( "          - with a named input : \n");
     DISPLAYOUT( "               + for compression, output to filename%s \n", LZ4_EXTENSION);
     DISPLAYOUT( "               + for decompression, output to filename without '%s'\n", LZ4_EXTENSION);
     DISPLAYOUT( "                    > if input filename has no '%s' extension : error \n", LZ4_EXTENSION);
+    DISPLAYOUT( "          - redirecting stdout does not change the output filename \n");
+    DISPLAYOUT( "          - use -c to send a named input's result to stdout \n");
     DISPLAYOUT( "\n");
     DISPLAYOUT( "Compression levels : \n");
     DISPLAYOUT( "---------------------\n");
@@ -553,7 +555,9 @@ int main(int argCount, const char** argv)
         multiple_inputs=1;
     }
     if (exeNameMatch(exeName, UNLZ4)) { mode = om_decompress; }
-    if (exeNameMatch(exeName, LZ4_LEGACY)) { g_lz4c_legacy_commands=1; }
+    if (exeNameMatch(exeName, LZ4_LEGACY) || exeNameMatch(exeName, "lz4c32")) {
+        g_lz4c_legacy_commands=1;
+    }
 
     /* command switches */
     for(argNb=1; argNb<argCount; argNb++) {
@@ -565,6 +569,8 @@ int main(int argCount, const char** argv)
         if (!all_arguments_are_files && argument[0]=='-') {
             /* '-' means stdin/stdout */
             if (argument[1]==0) {
+                inFileNames[ifnIdx++] = stdinmark;
+                if (multiple_inputs) continue;
                 if (!input_filename) input_filename=stdinmark;
                 else output_filename=stdoutmark;
                 continue;
@@ -812,8 +818,9 @@ int main(int argCount, const char** argv)
             continue;
         }
 
-        /* Store in *inFileNames[] if -m is used. */
-        if (multiple_inputs) { inFileNames[ifnIdx++] = argument; continue; }
+        /* Keep operands for modes enabled after the first file name too. */
+        inFileNames[ifnIdx++] = argument;
+        if (multiple_inputs) continue;
 
         /* original cli logic : lz4 input output */
         /* First non-option arg is input_filename. */
@@ -893,6 +900,11 @@ int main(int argCount, const char** argv)
          * one worker thread (-T1) unless -T# (or LZ4_NBWORKERS), or --single-thread */
         LZ4F_preferences_t framePrefs;
         size_t const customBlockSize = LZ4IO_framePreferences(prefs, &framePrefs);
+        unsigned u;
+        for (u=0; u<ifnIdx; u++) {
+            if (!strcmp(inFileNames[u], stdinmark))
+                errorOut("error: benchmark mode requires named files, not standard input");
+        }
         if (!frameCrcRequested) framePrefs.frameInfo.contentChecksumFlag = LZ4F_noContentChecksum;
         framePrefs.nbWorkers = singleThread ? 0 : 1;
         if (nbWorkersRequested && !singleThread) {
@@ -926,7 +938,7 @@ int main(int argCount, const char** argv)
     if (!strcmp(input_filename, stdinmark)) {
         /* if input==stdin and no output defined, stdout becomes default output */
         if (!output_filename) output_filename = stdoutmark;
-        if (contentSizeFlag){
+        if (contentSizeFlag && UTIL_getOpenFileSize(stdin) == 0) {
             DISPLAYLEVEL(2, "warning : --content-size cannot determine size when used with stdin\n");
         }
     }
