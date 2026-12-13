@@ -252,66 +252,13 @@ ada_really_inline uint64_t try_parse_ipv4_avx512(const char* data,
 
 #if defined(ADA_HYBRID_IPV4)
 // A mask and a multiply turn where the dots are into a table index; the
-// entry's pshufb pattern lines up the digits for pmaddubsw, and its offsets
-// range-check every lane. Needs SSE4.1 (pshufb, pmaddubsw, pinsrd, ptest).
+// entry's pshufb pattern lines up the digits, and its bounds range-check every
+// lane. Needs SSE4.1 (pshufb, pinsrq, ptest).
 //
-// Lanes after the shuffle (T/O/H = tens/ones/hundreds of an octet):
-//   lane:    0  1  2  3  4  5  6  7    8  9 10 11 12 13 14 15
-//   holds:  Td Od Tc Oc Tb Ob Ta Oa   Hd  - Hc  . Hb  . Ha  .
-//   weight: 10  1 10  1 10  1 10  1  100  0 100 0 100 0 100 0
-namespace ipv4_hybrid {
-
-// Gathers the five digit-or-dot bits that the mask selects, like
-// pext(word, mask) from BMI2 would, but with a mask and a multiply: the
-// multiply's partial products move the five bits to bits 59-63, with no two of
-// them landing on the same bit (so no carries), and the shift leaves them in
-// bits 1-5, the same doubled index pext gives for ASCII. Bit 7 of char 0 is
-// dropped: that char is a digit lane of every entry, so the range check
-// rejects it anyway. This is a cycle or so slower than pext on CPUs where pext
-// is fast, but it needs no BMI2 and avoids pext's microcoded implementation on
-// AMD Zen 1 and Zen 2.
-template <uint64_t mask>
-constexpr size_t dot_index(uint64_t word) noexcept {
-  constexpr uint64_t bits = mask & ~uint64_t(0x80);
-  constexpr uint64_t magic = [] {
-    uint64_t result = 0;
-    int target = 59;
-    for (uint64_t remaining = bits; remaining != 0;
-         remaining &= remaining - 1, ++target) {
-      result |= uint64_t(1) << (target - std::countr_zero(remaining));
-    }
-    return result;
-  }();
-  return ((word & bits) * magic) >> 58;
-}
-
-// Every placement of the five digit bits, with the other bits clear or set,
-// must give pext's doubled index.
-template <uint64_t mask>
-constexpr bool dot_index_is_exact() noexcept {
-  constexpr uint64_t bits = mask & ~uint64_t(0x80);
-  for (size_t index = 0; index < entries_per_half; ++index) {
-    uint64_t word = 0;
-    size_t bit = 0;
-    for (uint64_t remaining = bits; remaining != 0;
-         remaining &= remaining - 1, ++bit) {
-      if (((index >> bit) & 1) != 0) {
-        word |= remaining & (~remaining + 1);
-      }
-    }
-    if (dot_index<mask>(word) != 2 * index ||
-        dot_index<mask>(word | ~bits) != 2 * index) {
-      return false;
-    }
-  }
-  return true;
-}
-
-static_assert(dot_index_is_exact<head_digit_bits>() &&
-                  dot_index_is_exact<tail_digit_bits>(),
-              "the multiply must match pext");
-
-}  // namespace ipv4_hybrid
+// Lanes after the shuffle (O/T/H = ones/tens/hundreds of an octet, raw
+// chars, 0 where an octet has fewer digits):
+//   lane:    0  1  2  3    4  5  6  7    8  9 10 11   12 13 14 15
+//   holds:  Od Oc Ob Oa   Td Tc Tb Ta   Hd Hc Hb Ha    .  -  .  .
 
 // Only 7 chars: every octet is a single digit, so check the chars directly.
 ada_really_inline uint64_t parse_ipv4_seven_chars(const char* data,
@@ -371,13 +318,12 @@ ada_really_inline uint64_t parse_ipv4_hybrid(const char* data,
       _mm_loadl_epi64(
           reinterpret_cast<const __m128i*>(vector_data + tail_offset)));
 
-  const size_t index_low =
-      ipv4_hybrid::dot_index<ipv4_hybrid::head_digit_bits>(head);
-  const size_t index_high =
-      ipv4_hybrid::dot_index<ipv4_hybrid::tail_digit_bits>(tail);
+  const size_t index_low = ipv4_hybrid::dot_index(head);
+  const size_t index_high = ipv4_hybrid::dot_index(tail);
 
-  if (len - hybrid_table.get_length<low>(index_low) !=
-      hybrid_table.get_length<high>(index_high)) {
+  if (hybrid_table.get_length<low>(index_low) +
+          hybrid_table.get_length<high>(index_high) !=
+      len) {
     return ipv4_fast_fail;
   }
 
@@ -386,25 +332,37 @@ ada_really_inline uint64_t parse_ipv4_hybrid(const char* data,
   const __m128i high_entry = _mm_loadu_si128(
       reinterpret_cast<const __m128i*>(hybrid_table.get<high>(index_high)));
 
-  // Interlaced 4 bytes at a time, high first.
-  const __m128i pattern = _mm_unpacklo_epi32(high_entry, low_entry);
-  const __m128i lanes =
-      _mm_shuffle_epi8(_mm_sub_epi8(head_tail, _mm_set1_epi8('0')), pattern);
-  const __m128i products =
-      _mm_maddubs_epi16(lanes, _mm_setr_epi8(10, 1, 10, 1, 10, 1, 10, 1, 100, 0,
-                                             100, 0, 100, 0, 100, 0));
-  const __m128i sums =
-      _mm_add_epi16(products, _mm_shuffle_epi32(products, 0xEE));
+  // Interlaced 2 bytes at a time, high first: ones of D C B A in lanes 0-3,
+  // tens in 4-7, hundreds in 8-11, the dots of C and A and B in 12, 14, 15.
+  const __m128i pattern = _mm_unpacklo_epi16(high_entry, low_entry);
+  const __m128i sub = _mm_unpackhi_epi16(high_entry, low_entry);
+  const __m128i lanes = _mm_shuffle_epi8(head_tail, pattern);
 
-  const __m128i too_big = _mm_and_si128(
-      sums,
-      _mm_setr_epi16(static_cast<short>(0xFF00), static_cast<short>(0xFF00),
-                     static_cast<short>(0xFF00), static_cast<short>(0xFF00), 0,
-                     0, 0, 0));
+  // Octets fit in a byte, so no multiply: pshufb reads only the low nibble,
+  // which for '0'-'9' is the digit, so 10 * tens and 100 * hundreds come
+  // straight from lookups on the raw chars. The tens table also takes off the
+  // '0' of the ones char (an absent tens lane is 0 and reads entry 0 too).
+  // A hundreds digit is at most 2 (the range check below) and ones plus tens
+  // at most 99, so only the last add can wrap: then it ends below hundreds.
+  const __m128i tens = _mm_srli_epi64(
+      _mm_shuffle_epi8(_mm_setr_epi8(-48, -38, -28, -18, -8, 2, 12, 22, 32, 42,
+                                     0, 0, 0, 0, 0, 0),
+                       lanes),
+      32);
+  const __m128i hundreds = _mm_srli_si128(
+      _mm_shuffle_epi8(_mm_setr_epi8(0, 100, char(200), 0, 0, 0, 0, 0, 0, 0, 0,
+                                     0, 0, 0, 0, 0),
+                       lanes),
+      8);
+  const __m128i value = _mm_add_epi8(_mm_add_epi8(lanes, tens), hundreds);
+  const __m128i too_big = _mm_subs_epu8(hundreds, value);
 
-  const __m128i sub = _mm_unpackhi_epi32(high_entry, low_entry);
-  const __m128i flips = _mm_setr_epi8(9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9,
-                                      char(0xFE), 9, char(0xFE), 9, char(0xFE));
+  // Every lane minus its sub must be at most sub ^ flips: '9' - sub on ones
+  // and tens (so '1'-'9' on a leading digit), 1 on a hundreds lane ('1' or
+  // '2', and 0 when absent), and exactly 0 on the dot lanes 12, 14, 15.
+  const __m128i flips =
+      _mm_setr_epi8(0x39, 0x39, 0x39, 0x39, 0x39, 0x39, 0x39, 0x39, 0x30, 0x30,
+                    0x30, 0x30, 0x2E, 0x39, 0x2E, 0x2E);
   const __m128i bad_lanes =
       _mm_subs_epu8(_mm_sub_epi8(lanes, sub), _mm_xor_si128(sub, flips));
 
@@ -413,7 +371,7 @@ ada_really_inline uint64_t parse_ipv4_hybrid(const char* data,
     return ipv4_fast_fail;
   }
 
-  return static_cast<uint32_t>(_mm_cvtsi128_si32(_mm_packus_epi16(sums, sums)));
+  return static_cast<uint32_t>(_mm_cvtsi128_si32(value));
 }
 
 // The same, after dropping the trailing dot. Kept out of line: it only runs
@@ -426,10 +384,13 @@ ada_never_inline uint64_t parse_ipv4_hybrid_trailing_dot(const char* data,
 // One trailing dot is WHATWG-legal ("1.2.3.4."), but a strict address never
 // ends with one: the dot is only looked at once the strict parse has failed,
 // which keeps it off the common path.
+// Takes any length: parse_ipv4_hybrid sends everything outside 8-15 to
+// parse_ipv4_seven_chars, which rejects all but 7, and only 8-16 chars can
+// end in a dot worth dropping.
 ada_really_inline uint64_t try_parse_ipv4_hybrid(const char* data,
                                                  size_t len) noexcept {
   const uint64_t result = parse_ipv4_hybrid(data, len);
-  if (result != ipv4_fast_fail || data[len - 1] != '.') {
+  if (result != ipv4_fast_fail || len - 8 > 8 || data[len - 1] != '.') {
     return result;
   }
   return parse_ipv4_hybrid_trailing_dot(data, len);
@@ -467,10 +428,10 @@ ada_really_inline uint64_t parse_ipv4_seven_chars_neon(const char* data,
 }
 
 // The parse_ipv4_hybrid scheme on NEON, with its own table (see
-// ipv4_neon_table.h). After the tbl, each octet owns four lanes:
+// ipv4_neon_table.h). After the tbl (O/T/H = ones/tens/hundreds of an octet,
+// digit values, 0 where an octet has fewer digits):
 //   lane:    0  1  2  3    4  5  6  7    8  9 10 11   12 13 14 15
-//   holds:  Hd Td Od  -   Hc Tc Oc  .   Hb Tb Ob  .   Ha Ta Oa  .
-//   weight: 100 10 1  0  100 10 1  0   100 10 1  0   100 10 1  0
+//   holds:  Od Oc Ob Oa   Td Tc Tb Ta   Hd Hc Hb Ha    .  -  .  .
 // Strict four-group dotted-decimal, no trailing dot: unusual-but-valid forms
 // (octal, hex, leading zeros, fewer than four parts) return ipv4_fast_fail so
 // the general parser runs.
@@ -481,7 +442,7 @@ ada_really_inline uint64_t parse_ipv4_neon(const char* data,
   using ipv4_neon::neon_table;
 
   const size_t tail_offset = len - 8;
-  if (tail_offset > 7) [[unlikely]] {
+  if (tail_offset > 7) {
     return parse_ipv4_seven_chars_neon(data, len);
   }
 
@@ -490,54 +451,60 @@ ada_really_inline uint64_t parse_ipv4_neon(const char* data,
   std::memcpy(&head, data, 8);
   std::memcpy(&tail, data + tail_offset, 8);
 
-  const size_t index_low = ipv4_neon::pext<ipv4_neon::head_digit_bits>(head);
-  const size_t index_high = ipv4_neon::pext<ipv4_neon::tail_digit_bits>(tail);
+  const size_t index_low = ipv4_neon::dot_index(head);
+  const size_t index_high = ipv4_neon::dot_index(tail);
 
   if (len - neon_table.shares[low][index_low] !=
       neon_table.shares[high][index_high]) {
     return ipv4_fast_fail;
   }
 
-  const uint64x2_t low_entry = vreinterpretq_u64_u8(
+  const uint16x8_t low_entry = vreinterpretq_u16_u8(
       vld1q_u8(neon_table.entries[low][index_low].pattern.data()));
-  const uint64x2_t high_entry = vreinterpretq_u64_u8(
+  const uint16x8_t high_entry = vreinterpretq_u16_u8(
       vld1q_u8(neon_table.entries[high][index_high].pattern.data()));
-  // Each entry is its pattern, then its sub: high takes lanes 0-7.
+  // Each entry is its pattern, then its sub: interlaced 2 bytes at a time,
+  // high first.
   const uint8x16_t pattern =
-      vreinterpretq_u8_u64(vzip1q_u64(high_entry, low_entry));
+      vreinterpretq_u8_u16(vzip1q_u16(high_entry, low_entry));
   const uint8x16_t sub =
-      vreinterpretq_u8_u64(vzip2q_u64(high_entry, low_entry));
+      vreinterpretq_u8_u16(vzip2q_u16(high_entry, low_entry));
 
   const uint8x16_t head_tail = vcombine_u8(vcreate_u8(head), vcreate_u8(tail));
   const uint8x16_t lanes =
       vqtbl1q_u8(vsubq_u8(head_tail, vdupq_n_u8('0')), pattern);
 
-  // Widening multiplies, then two pairwise adds: one sum per octet, in u16
-  // lanes 0-3 (D, C, B, A).
-  static constexpr uint8_t weights[16] = {100, 10, 1, 0, 100, 10, 1, 0,
-                                          100, 10, 1, 0, 100, 10, 1, 0};
-  const uint8x16_t weight = vld1q_u8(weights);
-  const uint16x8_t products =
-      vpaddq_u16(vmull_u8(vget_low_u8(lanes), vget_low_u8(weight)),
-                 vmull_high_u8(lanes, weight));
-  const uint16x4_t sums = vget_low_u16(vpaddq_u16(products, products));
+  // Octets fit in a byte, so no multiply: 10 * tens and 100 * hundreds come
+  // from tbl lookups on the digits (an absent lane is 0 and reads entry 0).
+  // A hundreds digit is at most 2 (the range check below) and ones plus tens
+  // at most 99, so only the last add can wrap: then it ends below hundreds.
+  static constexpr uint8_t tens_table[16] = {0,  10, 20, 30, 40, 50, 60, 70,
+                                             80, 90, 0,  0,  0,  0,  0,  0};
+  static constexpr uint8_t hundreds_table[16] = {0, 100, 200, 0, 0, 0, 0, 0,
+                                                 0, 0,   0,   0, 0, 0, 0, 0};
+  const uint8x8_t ones_tens = vget_low_u8(lanes);
+  const uint8x8_t tens = vreinterpret_u8_u64(vshr_n_u64(
+      vreinterpret_u64_u8(vqtbl1_u8(vld1q_u8(tens_table), ones_tens)), 32));
+  const uint8x8_t hundreds =
+      vqtbl1_u8(vld1q_u8(hundreds_table), vget_high_u8(lanes));
+  const uint8x8_t value = vadd_u8(vadd_u8(ones_tens, hundreds), tens);
+  const uint8x8_t too_big = vqsub_u8(hundreds, value);
 
-  // A digit lane minus its sub must be at most 9 - sub (so 1-9 on a leading
-  // digit), a dot lane (7, 11, 15) minus its sub exactly 0; lane 3 (D has no
-  // dot) always holds 0.
-  static constexpr uint8_t flips[16] = {9, 9, 9, 0,    9, 9, 9, 0xFE,
-                                        9, 9, 9, 0xFE, 9, 9, 9, 0xFE};
+  // A lane minus its sub must be at most sub ^ flips: 9 - sub on ones and
+  // tens (so 1-9 on a leading digit), sub on hundreds (so 1-2 when present,
+  // 0 when absent) and exactly 0 on the dot lanes 12, 14, 15; lane 13 (D has
+  // no dot) always holds 0.
+  static constexpr uint8_t flips[16] = {9, 9, 9, 9, 9,    9, 9,    9,
+                                        0, 0, 0, 0, 0xFE, 0, 0xFE, 0xFE};
   const uint8x16_t bad_lanes =
       vqsubq_u8(vsubq_u8(lanes, sub), veorq_u8(sub, vld1q_u8(flips)));
-  const uint16x4_t too_big = vshr_n_u16(sums, 8);
-  const uint8x16_t errors = vorrq_u8(
-      bad_lanes, vreinterpretq_u8_u16(vcombine_u16(too_big, vdup_n_u16(0))));
+  const uint8x16_t errors =
+      vorrq_u8(bad_lanes, vcombine_u8(too_big, vdup_n_u8(0)));
   if (vmaxvq_u32(vreinterpretq_u32_u8(errors)) != 0) [[unlikely]] {
     return ipv4_fast_fail;
   }
 
-  return vget_lane_u32(vreinterpret_u32_u8(vmovn_u16(vcombine_u16(sums, sums))),
-                       0);
+  return vget_lane_u32(vreinterpret_u32_u8(value), 0);
 }
 
 // The same, after dropping the trailing dot. Kept out of line: it only runs
@@ -550,10 +517,13 @@ ada_never_inline uint64_t parse_ipv4_neon_trailing_dot(const char* data,
 // One trailing dot is WHATWG-legal ("1.2.3.4."), but a strict address never
 // ends with one: the dot is only looked at once the strict parse has failed,
 // which keeps it off the common path.
+// Takes any length: parse_ipv4_neon sends everything outside 8-15 to
+// parse_ipv4_seven_chars_neon, which rejects all but 7, and only 8-16 chars
+// can end in a dot worth dropping.
 ada_really_inline uint64_t try_parse_ipv4_neon(const char* data,
                                                size_t len) noexcept {
   const uint64_t result = parse_ipv4_neon(data, len);
-  if (result != ipv4_fast_fail || data[len - 1] != '.') {
+  if (result != ipv4_fast_fail || len - 8 > 8 || data[len - 1] != '.') {
     return result;
   }
   return parse_ipv4_neon_trailing_dot(data, len);
@@ -571,27 +541,31 @@ ada_really_inline uint64_t try_parse_ipv4_neon(const char* data,
  * On x86-64 SSE4.1 targets, uses the hybrid table + pshufb parse (two
  * 8-byte loads, no source over-read, small compile-time lookup table).
  * On little-endian AArch64, uses the same scheme with NEON tbl in place of
- * pshufb and a multiply in place of pext.
+ * pshufb.
  * Otherwise uses an unrolled scalar path (typically faster than SSE2/NEON
  * pre-validation for these 7-16 byte hosts).
  */
 ada_really_inline uint64_t
 try_parse_ipv4_fast(std::string_view input) noexcept {
   const size_t len = input.size();
+  const char* data = input.data();
+#if defined(ADA_HYBRID_IPV4)
+  // The hybrid parser checks the length itself, once.
+  return detail::try_parse_ipv4_hybrid(data, len);
+#elif defined(ADA_NEON_IPV4)
+  // So does the NEON one.
+  return detail::try_parse_ipv4_neon(data, len);
+#else
   // Shortest pure decimal: "0.0.0.0" (7). Longest + trailing dot: 16.
   if (len < 7 || len > 16) [[unlikely]] {
     return ipv4_fast_fail;
   }
-  const char* data = input.data();
 
 #if defined(ADA_AVX512_IPV4)
   return detail::try_parse_ipv4_avx512(data, len);
-#elif defined(ADA_HYBRID_IPV4)
-  return detail::try_parse_ipv4_hybrid(data, len);
-#elif defined(ADA_NEON_IPV4)
-  return detail::try_parse_ipv4_neon(data, len);
 #else
   return detail::parse_ipv4_decimal_scalar(data, data + len);
+#endif
 #endif
 }
 
