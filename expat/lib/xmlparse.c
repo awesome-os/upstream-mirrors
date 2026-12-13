@@ -357,8 +357,7 @@ typedef struct {
 // This structure allows mapping attribute names to instances of
 // `DEFAULT_ATTRIBUTE`.
 typedef struct {
-  // Member `name` goes first to make this structure compatible with structure
-  // `NAMED` (further up), which is needed to support use of structure
+  // Member `name` goes first to allow use of structure
   // `NAME_AND_DEFAULT_ATTRIBUTE` in a hash table as implemented by function
   // `lookup` (further down).
   const XML_Char *name;
@@ -830,6 +829,7 @@ struct XML_ParserStruct {
   size_t m_groupSize;
   XML_Char m_namespaceSeparator;
   XML_Parser m_parentParser;
+  size_t m_subParserCount;
   XML_ParsingStatus m_parsingStatus;
 #ifdef XML_DTD
   XML_Bool m_isParamEntity;
@@ -1383,6 +1383,9 @@ parserCreate(const XML_Char *encodingName,
   if (! parser)
     return parser;
 
+  parser->m_parentParser = parentParser;
+  parser->m_subParserCount = 0;
+
 #if XML_GE == 1
   // Initialize .m_alloc_tracker
   memset(&parser->m_alloc_tracker, 0, sizeof(MALLOC_TRACKER));
@@ -1395,10 +1398,7 @@ parserCreate(const XML_Char *encodingName,
 
     // NOTE: This initialization needs to come this early because these fields
     //       are read by allocation tracking code
-    parser->m_parentParser = NULL;
     parser->m_accounting.countBytesDirect = 0;
-  } else {
-    parser->m_parentParser = parentParser;
   }
 
   // Record XML_ParserStruct allocation we did a few lines up before
@@ -1419,8 +1419,6 @@ parserCreate(const XML_Char *encodingName,
                     rootParser->m_alloc_tracker.bytesAllocated,
                     rootParser->m_alloc_tracker.peakBytesAllocated, __LINE__);
   }
-#else
-  parser->m_parentParser = NULL;
 #endif // XML_GE == 1
 
   parser->m_buffer = NULL;
@@ -1475,6 +1473,12 @@ parserCreate(const XML_Char *encodingName,
   poolInit(&parser->m_tempPool, parser);
   poolInit(&parser->m_temp2Pool, parser);
   parserInit(parser, encodingName, /*isReset=*/false);
+
+  // Register as a subparser with the parent
+  // NOTE: This needs to be done before any clean-up code that is calling
+  //       `XML_ParserFree`.
+  if (parentParser)
+    parentParser->m_subParserCount++;
 
   if (encodingName && ! parser->m_protocolEncodingName) {
     if (dtd) {
@@ -1631,7 +1635,8 @@ XML_Bool XMLCALL
 XML_ParserReset(XML_Parser parser, const XML_Char *encodingName) {
   TAG *tStk;
 
-  if ((parser == NULL) || isCalledFromInsideHandler(parser))
+  if ((parser == NULL) || isCalledFromInsideHandler(parser)
+      || parser->m_subParserCount > 0)
     return XML_FALSE;
 
   if (parser->m_parentParser)
@@ -1864,7 +1869,8 @@ XML_ExternalEntityParserCreate(XML_Parser oldParser, const XML_Char *context,
   parser->m_hash_secret_salt_128 = oldhash_secret_salt_128;
   parser->m_hash_secret_salt_set = oldhash_secret_salt_set;
   parser->m_reparseDeferralEnabled = oldReparseDeferralEnabled;
-  parser->m_parentParser = oldParser;
+  // NOTE: `m_parentParser` and `m_subParserCount` are initialized by the call
+  //        to `parserCreate` above.
 #ifdef XML_DTD
   parser->m_paramEntityParsing = oldParamEntityParsing;
   parser->m_prologState.inEntityValue = oldInEntityValue;
@@ -1908,8 +1914,13 @@ destroyBindings(BINDING *bindings, XML_Parser parser) {
 void XMLCALL
 XML_ParserFree(XML_Parser parser) {
   TAG *tagList;
-  if ((parser == NULL) || isCalledFromInsideHandler(parser))
+  if (parser == NULL)
     return;
+  if (isCalledFromInsideHandler(parser) || parser->m_subParserCount > 0)
+    // Prevent a crash at the cost of leaking memory (by not freeing the
+    // parser). The public API has no error channel for this case.
+    return;
+
   // The application-defined release callback may access the parser, so it
   // must run before any parser state is freed.
   if (parser->m_unknownEncodingRelease)
@@ -1982,6 +1993,13 @@ XML_ParserFree(XML_Parser parser) {
   FREE(parser, parser->m_dataBuf);
   FREE(parser, parser->m_nsAtts);
   FREE(parser, parser->m_unknownEncodingMem);
+
+  // Unregister from the parent
+  if (parser->m_parentParser) {
+    assert(parser->m_parentParser->m_subParserCount > 0);
+    parser->m_parentParser->m_subParserCount--;
+  }
+
   FREE(parser, parser);
 }
 
@@ -4372,14 +4390,24 @@ storeAtts(XML_Parser parser, const ENCODING *enc, const char *attStr,
     const XML_Char *name = poolCopyString(&dtd->pool, tagNamePtr->str);
     if (! name)
       return XML_ERROR_NO_MEMORY;
+
+    /* Work on a temporary instance so that we do not leave a half-done
+       entry in the table on out-of-memory in setElementTypePrefix. */
+    ELEMENT_TYPE tempElem;
+    memset(&tempElem, 0, sizeof(ELEMENT_TYPE));
+    tempElem.name = name;
+    hashTableInit(&(tempElem.defaultAttForName), parser);
+
+    if (parser->m_ns && ! setElementTypePrefix(parser, &tempElem))
+      return XML_ERROR_NO_MEMORY;
+
     elementType = (ELEMENT_TYPE *)lookup(parser, &dtd->elementTypes, name,
                                          sizeof(ELEMENT_TYPE));
     if (! elementType)
       return XML_ERROR_NO_MEMORY;
-    if (! elementType->defaultAttForName.parser)
-      hashTableInit(&(elementType->defaultAttForName), parser);
-    if (parser->m_ns && ! setElementTypePrefix(parser, elementType))
-      return XML_ERROR_NO_MEMORY;
+
+    assert(elementType->name == name); /* i.e. a new element */
+    memcpy(elementType, &tempElem, sizeof(ELEMENT_TYPE));
   }
   const size_t nDefaultAtts = elementType->nDefaultAtts;
 
@@ -8331,15 +8359,21 @@ setElementTypePrefix(XML_Parser parser, ELEMENT_TYPE *elementType) {
       PREFIX *prefix;
       const XML_Char *s;
       for (s = elementType->name; s != name; s++) {
-        if (! poolAppendChar(&dtd->pool, *s))
+        if (! poolAppendChar(&dtd->pool, *s)) {
+          poolDiscard(&dtd->pool);
           return 0;
+        }
       }
-      if (! poolAppendChar(&dtd->pool, XML_T('\0')))
+      if (! poolAppendChar(&dtd->pool, XML_T('\0'))) {
+        poolDiscard(&dtd->pool);
         return 0;
+      }
       prefix = (PREFIX *)lookup(parser, &dtd->prefixes, poolStart(&dtd->pool),
                                 sizeof(PREFIX));
-      if (! prefix)
+      if (! prefix) {
+        poolDiscard(&dtd->pool);
         return 0;
+      }
       if (prefix->name == poolStart(&dtd->pool))
         poolFinish(&dtd->pool);
       else
@@ -9010,7 +9044,7 @@ hash(XML_Parser parser, KEY s, size_t keyLen) {
 //
 // When inserting, a block of `createSize` number of bytes will be allocated
 // and set to zero, and the resulting block of memory will be considered
-// to start with a `NAMED` structure, and `->name = name;` is performed.
+// to start with an `XML_CHAR *` member, and it is set to `name`.
 // The fact that all other bytes in the structure are initially zero can
 // be used to tell cases "existed and found" and "newly inserted" apart
 // with the structure returned.
@@ -9042,7 +9076,7 @@ lookupWithLength(XML_Parser parser, HASH_TABLE *table, KEY name, size_t nameLen,
     unsigned long mask = (unsigned long)table->size - 1;
     i = h & mask;
     for (unsigned char step = 0; table->v[i];) {
-      if (keyeq(name, nameLen, table->v[i]->name))
+      if (keyeq(name, nameLen, *(KEY *)(table->v[i])))
         return table->v[i];
       if (! step)
         step = PROBE_STEP(h, mask, table->power);
@@ -9075,7 +9109,7 @@ lookupWithLength(XML_Parser parser, HASH_TABLE *table, KEY name, size_t nameLen,
       memset(newV, 0, tsize);
       for (i = 0; i < table->size; i++)
         if (table->v[i]) {
-          KEY const key = table->v[i]->name;
+          KEY const key = *(KEY *)(table->v[i]);
           unsigned long newHash = hash(parser, key, keylen(key));
           size_t j = newHash & newMask;
           for (unsigned char step = 0; newV[j];) {
@@ -9097,12 +9131,13 @@ lookupWithLength(XML_Parser parser, HASH_TABLE *table, KEY name, size_t nameLen,
       }
     }
   }
-  assert(createSize >= sizeof(NAMED));
+  assert(createSize >= sizeof(KEY));
   table->v[i] = MALLOC(table->parser, createSize);
   if (! table->v[i])
     return NULL;
   memset(table->v[i], 0, createSize);
-  table->v[i]->name = name; // NOTE: This requires and assumes zero termination!
+  *(KEY *)(table->v[i])
+      = name; // NOTE: This requires and assumes zero termination!
   (table->used)++;
   return table->v[i];
 }
@@ -9117,7 +9152,7 @@ lookupWithLength(XML_Parser parser, HASH_TABLE *table, KEY name, size_t nameLen,
 //
 // When inserting, a block of `createSize` number of bytes will be allocated
 // and set to zero, and the resulting block of memory will be considered
-// to start with a `NAMED` structure, and `->name = name;` is performed.
+// to start with an `XML_CHAR *` member, and it is set to `name`.
 // The fact that all other bytes in the structure are initially zero can
 // be used to tell cases "existed and found" and "newly inserted" apart
 // with the structure returned.
@@ -9647,19 +9682,32 @@ getElementType(XML_Parser parser, const ENCODING *enc, const char *ptr,
 
   if (! name)
     return NULL;
+
+  /* Does an entry already exist? */
+  ret = (ELEMENT_TYPE *)lookup(parser, &dtd->elementTypes, name, 0);
+  if (ret != NULL) {
+    poolDiscard(&dtd->pool);
+    return ret;
+  }
+  poolFinish(&dtd->pool);
+
+  /* Work on a temporary instance so that we do not leave a half-done
+     entry in the table on out-of-memory in setElementTypePrefix. */
+  ELEMENT_TYPE tempElem;
+  memset(&tempElem, 0, sizeof(ELEMENT_TYPE));
+  tempElem.name = name;
+  hashTableInit(&(tempElem.defaultAttForName), getRootParserOf(parser, NULL));
+
+  if (! setElementTypePrefix(parser, &tempElem))
+    return NULL;
+
   ret = (ELEMENT_TYPE *)lookup(parser, &dtd->elementTypes, name,
                                sizeof(ELEMENT_TYPE));
   if (! ret)
     return NULL;
-  if (! ret->defaultAttForName.parser)
-    hashTableInit(&(ret->defaultAttForName), getRootParserOf(parser, NULL));
-  if (ret->name != name)
-    poolDiscard(&dtd->pool);
-  else {
-    poolFinish(&dtd->pool);
-    if (! setElementTypePrefix(parser, ret))
-      return NULL;
-  }
+
+  assert(ret->name == name); /* i.e. a new entry */
+  memcpy(ret, &tempElem, sizeof(ELEMENT_TYPE));
   return ret;
 }
 
