@@ -97,7 +97,7 @@
 // RLSW Configuration
 //----------------------------------------------------------------------------------
 #ifndef RLSW_FRAMEBUFFER_OUTPUT_BGRA
-    #define RLSW_FRAMEBUFFER_OUTPUT_BGRA    true
+    #define RLSW_FRAMEBUFFER_OUTPUT_BGRA    true        // Only affects presentation functions: swCopyPixels(), swBlitPixels()
 #endif
 #ifndef RLSW_FRAMEBUFFER_COLOR_TYPE
     #define RLSW_FRAMEBUFFER_COLOR_TYPE     R8G8B8A8    // Or R5G6B5, R3G3B2, etc; see `sw_pixelformat_t`
@@ -473,6 +473,7 @@ typedef double              GLclampd;
 #define glTexImage2D(tr, l, if, w, h, b, f, t, p)   swTexImage2D((w), (h), (f), (t), (p))
 #define glTexSubImage2D(tr, l, x, y, w, h, f, t, p) swTexSubImage2D((x), (y), (w), (h), (f), (t), (p));
 #define glTexParameteri(tr, pname, param)           swTexParameteri((pname), (param))
+#define glGetTexImage(tr, l, f, t, p)               swGetTexImage((f), (t), (p))
 
 // OpenGL GL_EXT_framebuffer_object
 #define glGenFramebuffers(c, v)                             swGenFramebuffers((c), (v))
@@ -495,7 +496,6 @@ typedef double              GLclampd;
 #define glShadeModel(X)                             ((void)(X))
 #define glFrontFace(X)                              ((void)(X))
 #define glDepthFunc(X)                              ((void)(X))
-#define glGetTexImage(X,Y,Z,W,A)                    ((void)(X),(void)(Y),(void)(Z),(void)(W),(void)(A))
 #define glNormal3f(X,Y,Z)                           ((void)(X),(void)(Y),(void)(Z))
 #define glNormal3fv(X)                              ((void)(X))
 #define glNormalPointer(X,Y,Z)                      ((void)(X),(void)(Y),(void)(Z))
@@ -678,6 +678,7 @@ SWAPI void swClose(void);
 
 SWAPI bool swResize(int w, int h);
 SWAPI void swReadPixels(int x, int y, int w, int h, SWformat format, SWtype type, void *pixels);
+SWAPI void swCopyPixels(int x, int y, int w, int h, SWformat format, SWtype type, void *pixels);
 SWAPI void swBlitPixels(int xDst, int yDst, int wDst, int hDst, int xSrc, int ySrc, int wSrc, int hSrc, SWformat format, SWtype type, void *pixels);
 SWAPI void *swGetColorBuffer(int *width, int *height); // Restored for ESP-IDF compatibility
 SWAPI void swSwapColorBuffers(void); // Swap software renderer color/back buffers by pointer only
@@ -748,8 +749,9 @@ SWAPI void swGenTextures(int count, uint32_t *textures);
 SWAPI void swDeleteTextures(int count, uint32_t *textures);
 SWAPI void swBindTexture(uint32_t id);
 SWAPI void swTexStorage2D(int width, int height, SWinternalformat format);
-SWAPI void swTexImage2D(int width, int height, SWformat format, SWtype type, const void *data);
-SWAPI void swTexSubImage2D(GLint x, GLint y, GLsizei width, GLsizei height, GLenum format, GLenum type, const void *pixels);
+SWAPI void swTexImage2D(int width, int height, SWformat format, SWtype type, const void *pixels);
+SWAPI void swTexSubImage2D(int x, int y, int width, int height, SWformat format, SWtype type, const void *pixels);
+SWAPI void swGetTexImage(SWformat format, SWtype type, void *pixels);
 SWAPI void swTexParameteri(int param, int value);
 
 SWAPI void swGenFramebuffers(int count, uint32_t *framebuffers);
@@ -1019,7 +1021,7 @@ typedef struct sw_texture {
 typedef struct {
     sw_texture_t color;         // Default framebuffer color texture
 #if RLSW_DOUBLE_BUFFERING
-    sw_texture_t backColor; // Back buffer for multicore.
+    sw_texture_t backColor;     // Back buffer for multicore.
 #endif
     sw_texture_t depth;         // Default framebuffer depth texture
 } sw_default_framebuffer_t;
@@ -1030,13 +1032,13 @@ typedef struct {
 } sw_framebuffer_t;
 
 typedef struct {
-    void *data;             // Flat storage [capacity*stride] bytes
-    uint8_t *gen;           // Generation per slot [capacity]
-    uint32_t *freeList;     // Free indices stack [capacity]
-    int freeCount;
-    int watermark;          // Next blank index (starts at 1, skips 0)
-    int capacity;
-    size_t stride;
+    void *data;                 // Flat storage [capacity*stride] bytes
+    uint8_t *gen;               // Generation per slot [capacity]
+    uint32_t *freeList;         // Free indices stack [capacity]
+    int freeCount;              // Free indices count
+    int watermark;              // Next blank index (starts at 1, skips 0)
+    int capacity;               // Pool maximum capacity
+    size_t stride;              // Pool entries stride
 } sw_pool_t;
 
 // Graphic context data structure
@@ -1055,57 +1057,57 @@ typedef struct {
     float scClipMax[2];                     // Scissor rectangle maximum renderable point in clip space
 
     struct {
-        sw_vertex_t buffer[SW_MAX_CLIPPED_POLYGON_VERTICES];    // Buffer used for storing primitive vertices, used for processing and rendering
-        int vertexCount;                                        // Number of vertices in the primtive buffer
-        float color[4];                                         // Current color for the next pushed vertex
-        float texcoord[2];                                      // Current texture coordinates for the next push vertex
-        bool hasColorAlpha;                                     // Flag indicating whether the current primitive contains transparency
+        sw_vertex_t buffer[SW_MAX_CLIPPED_POLYGON_VERTICES]; // Buffer used for storing primitive vertices, used for processing and rendering
+        int vertexCount;                    // Number of vertices in the primtive buffer
+        float color[4];                     // Current color for the next pushed vertex
+        float texcoord[2];                  // Current texture coordinates for the next push vertex
+        bool hasColorAlpha;                 // Flag indicating whether the current primitive contains transparency
     } primitive;
 
     struct {
-        float *positions;
-        float *texcoords;
-        uint8_t *colors;
+        float *positions;                   // Positions data
+        float *texcoords;                   // Texture coordinates data
+        uint8_t *colors;                    // Colors data
     } array;
 
-    SWdraw drawMode;                                            // Current primitive mode (e.g., lines, triangles)
-    SWpoly polyMode;                                            // Current polygon filling mode (e.g., lines, triangles)
-    float pointRadius;                                          // Rasterized point radius
-    float lineWidth;                                            // Rasterized line width
+    SWdraw drawMode;                        // Current primitive mode (e.g., lines, triangles)
+    SWpoly polyMode;                        // Current polygon filling mode (e.g., lines, triangles)
+    float pointRadius;                      // Rasterized point radius
+    float lineWidth;                        // Rasterized line width
 
-    sw_matrix_t stackProjection[RLSW_MAX_PROJECTION_STACK_SIZE];  // Projection matrix stack for push/pop operations
-    sw_matrix_t stackModelview[RLSW_MAX_MODELVIEW_STACK_SIZE];    // Modelview matrix stack for push/pop operations
-    sw_matrix_t stackTexture[RLSW_MAX_TEXTURE_STACK_SIZE];        // Texture matrix stack for push/pop operations
-    uint32_t stackProjectionCounter;                            // Counter for matrix stack operations
-    uint32_t stackModelviewCounter;                             // Counter for matrix stack operations
-    uint32_t stackTextureCounter;                               // Counter for matrix stack operations
-    SWmatrix currentMatrixMode;                                 // Current matrix mode (e.g., sw_MODELVIEW, sw_PROJECTION)
-    sw_matrix_t *currentMatrix;                                 // Pointer to the currently used matrix according to the mode
-    sw_matrix_t matMVP;                                         // Model view projection matrix, calculated and used internally
-#ifdef SW_HAS_ESP_DSP
-    float matMVP_rm[16];                                        // Row-major MVP, kept in sync for esp-dsp dspm_mult_4x4x1_f32 vertex transform
-#endif
-    bool isDirtyMVP;                                            // Indicates if the MVP matrix should be rebuilt
+    sw_matrix_t stackProjection[RLSW_MAX_PROJECTION_STACK_SIZE]; // Projection matrix stack for push/pop operations
+    sw_matrix_t stackModelview[RLSW_MAX_MODELVIEW_STACK_SIZE]; // Modelview matrix stack for push/pop operations
+    sw_matrix_t stackTexture[RLSW_MAX_TEXTURE_STACK_SIZE]; // Texture matrix stack for push/pop operations
+    uint32_t stackProjectionCounter;        // Counter for matrix stack operations
+    uint32_t stackModelviewCounter;         // Counter for matrix stack operations
+    uint32_t stackTextureCounter;           // Counter for matrix stack operations
+    SWmatrix currentMatrixMode;             // Current matrix mode (e.g., sw_MODELVIEW, sw_PROJECTION)
+    sw_matrix_t *currentMatrix;             // Pointer to the currently used matrix according to the mode
+    sw_matrix_t matMVP;                     // Model view projection matrix, calculated and used internally
+#ifdef SW_HAS_ESP_DSP                       
+    float matMVP_rm[16];                    // Row-major MVP, kept in sync for esp-dsp dspm_mult_4x4x1_f32 vertex transform
+#endif                                      
+    bool isDirtyMVP;                        // Indicates if the MVP matrix should be rebuilt
 
-    sw_handle_t boundFramebufferId;                             // Framebuffer currently bound
-    sw_texture_t *colorBuffer;                                  // Color buffer currently bound
-    // NOTE: don't need backBuffer because it's already in the sw_default_framebuffer_t struct.
-    sw_texture_t *depthBuffer;                                  // Depth buffer currently bound
-    sw_pool_t framebufferPool;                                  // Framebuffer object pool
+    sw_handle_t boundFramebufferId;         // Framebuffer currently bound
+    sw_texture_t *colorBuffer;              // Color buffer currently bound
+    // NOTE: backBuffer is not needed because it's already in the sw_default_framebuffer_t struct
+    sw_texture_t *depthBuffer;              // Depth buffer currently bound
+    sw_pool_t framebufferPool;              // Framebuffer object pool
 
-    sw_texture_t *boundTexture;                                 // Texture currently bound
-    sw_pool_t texturePool;                                      // Texture object pool
+    sw_texture_t *boundTexture;             // Texture currently bound
+    sw_pool_t texturePool;                  // Texture object pool
 
-    SWfactor srcFactor;                                         // Source blending factor
-    SWfactor dstFactor;                                         // Destination bleending factor
-    uint32_t blendFlags;                                        // Flags about the current blend mode
-    sw_blend_f blendFunc;                                       // Source blend function
+    SWfactor srcFactor;                     // Source blending factor
+    SWfactor dstFactor;                     // Destination bleending factor
+    uint32_t blendFlags;                    // Flags about the current blend mode
+    sw_blend_f blendFunc;                   // Source blend function
 
-    SWface cullFace;                                            // Faces to cull
-    SWerrcode errCode;                                          // Last error code
+    SWface cullFace;                        // Faces to cull
+    SWerrcode errCode;                      // Last error code
 
-    uint32_t userState;                                         // User-defined pipeline state
-    uint32_t rasterState;                                       // Cleaned pipeline state for the rasterizer
+    uint32_t userState;                     // User-defined pipeline state
+    uint32_t rasterState;                   // Cleaned pipeline state for the rasterizer
 } sw_context_t;
 
 //----------------------------------------------------------------------------------
@@ -2478,6 +2480,64 @@ static sw_texture_sampler_f sw_texture_pick_sampler(const sw_texture_t *tex, con
 
     SWfilter filter = (L2 > 1.0f)? tex->minFilter : tex->magFilter;
     return (filter == SW_LINEAR)? sw_texture_sample_linear : sw_texture_sample_nearest;
+}
+
+// Copy texture region as stored, converting format if needed (used by swReadPixels() and swGetTexImage())
+static bool sw_texture_read_region(void *dst, int dstPitch, const sw_texture_t *src, int x, int y, int w, int h, sw_pixelformat_t format)
+{
+    int srcPixelSize = SW_PIXELFORMAT_SIZE[src->format];
+    int srcPitch = src->width*srcPixelSize;
+
+    const uint8_t *s = (const uint8_t *)src->pixels + y*srcPitch + x*srcPixelSize;
+    uint8_t *d = (uint8_t *)dst;
+
+    if (format == src->format)
+    {
+        int rowBytes = w*srcPixelSize;
+
+        if ((rowBytes == srcPitch) && (rowBytes == dstPitch)) memcpy(d, s, (size_t)rowBytes*h);
+        else for (int iy = 0; iy < h; iy++, s += srcPitch, d += dstPitch) memcpy(d, s, rowBytes);
+
+        return true;
+    }
+
+    bool srcIsFloat = (src->format >= SW_PIXELFORMAT_COLOR_R32) && (src->format <= SW_PIXELFORMAT_COLOR_R16G16B16A16);
+    bool dstIsFloat = (format >= SW_PIXELFORMAT_COLOR_R32) && (format <= SW_PIXELFORMAT_COLOR_R16G16B16A16);
+
+    if (srcIsFloat || dstIsFloat)
+    {
+        sw_pixel_read_color_f readColor = sw_pixel_get_read_color_func(src->format);
+        sw_pixel_write_color_f writeColor = sw_pixel_get_write_color_func(format);
+        if ((readColor == NULL) || (writeColor == NULL)) return false;
+
+        for (int iy = 0; iy < h; iy++, s += srcPitch, d += dstPitch)
+        {
+            for (int ix = 0; ix < w; ix++)
+            {
+                float color[4];
+                readColor(color, s, ix);
+                writeColor(d, color, ix);
+            }
+        }
+    }
+    else
+    {
+        sw_pixel_read_color8_f readColor8 = sw_pixel_get_read_color8_func(src->format);
+        sw_pixel_write_color8_f writeColor8 = sw_pixel_get_write_color8_func(format);
+        if ((readColor8 == NULL) || (writeColor8 == NULL)) return false;
+
+        for (int iy = 0; iy < h; iy++, s += srcPitch, d += dstPitch)
+        {
+            for (int ix = 0; ix < w; ix++)
+            {
+                uint8_t color[4];
+                readColor8(color, s, ix);
+                writeColor8(d, color, ix);
+            }
+        }
+    }
+
+    return true;
 }
 //-------------------------------------------------------------------------------------------
 
@@ -3983,7 +4043,37 @@ bool swResize(int w, int h)
     return sw_default_framebuffer_alloc(&RLSW.framebuffer, w, h);
 }
 
+// Read color buffer pixels as stored, like glReadPixels()
 void swReadPixels(int x, int y, int w, int h, SWformat format, SWtype type, void *pixels)
+{
+    // REVIEW: Handle depth buffer copy here or consider it as an error ?
+    if (format == SW_DEPTH_COMPONENT) { RLSW.errCode = SW_INVALID_ENUM; return; }
+
+    sw_pixelformat_t pFormat = (sw_pixelformat_t)sw_pixel_get_format(format, type);
+    if (pFormat <= SW_PIXELFORMAT_UNKNOWN) { RLSW.errCode = SW_INVALID_ENUM; return; }
+
+    if ((w < 0) || (h < 0)) { RLSW.errCode = SW_INVALID_VALUE; return; }
+    if (pixels == NULL) return;
+
+    // Clip requested region to the color buffer bounds
+    int x0 = (x > 0)? x : 0;
+    int y0 = (y > 0)? y : 0;
+    int x1 = ((x + w) < RLSW.colorBuffer->width)? (x + w) : RLSW.colorBuffer->width;
+    int y1 = ((y + h) < RLSW.colorBuffer->height)? (y + h) : RLSW.colorBuffer->height;
+    if ((x0 >= x1) || (y0 >= y1)) return;
+
+    int dstPixelSize = SW_PIXELFORMAT_SIZE[pFormat];
+    int dstPitch = w*dstPixelSize;
+    uint8_t *dst = (uint8_t *)pixels + (y0 - y)*dstPitch + (x0 - x)*dstPixelSize;
+
+    if (!sw_texture_read_region(dst, dstPitch, RLSW.colorBuffer, x0, y0, x1 - x0, y1 - y0, pFormat))
+    {
+        RLSW.errCode = SW_INVALID_OPERATION;
+    }
+}
+
+// Copy color buffer pixels for presentation (flipped, BGRA if RLSW_FRAMEBUFFER_OUTPUT_BGRA)
+void swCopyPixels(int x, int y, int w, int h, SWformat format, SWtype type, void *pixels)
 {
     // REVIEW: Handle depth buffer copy here or consider it as an error ?
     if (format == SW_DEPTH_COMPONENT) { RLSW.errCode = SW_INVALID_ENUM; return; }
@@ -4033,7 +4123,7 @@ void swBlitPixels(int xDst, int yDst, int wDst, int hDst, int xSrc, int ySrc, in
     // TODO: REVIEW: This repeats the operations if true, so a copy function can be made without these checks
     if ((xDst == xSrc) && (yDst == ySrc) && (wDst == wSrc) && (hDst == hSrc))
     {
-        swReadPixels(xSrc, ySrc, wSrc, hSrc, format, type, pixels);
+        swCopyPixels(xSrc, ySrc, wSrc, hSrc, format, type, pixels);
     }
     else
     {
@@ -4963,7 +5053,7 @@ void swTexStorage2D(int width, int height, SWinternalformat format)
     (void)sw_texture_alloc(RLSW.boundTexture, NULL, width, height, pixelFormat);
 }
 
-void swTexImage2D(int width, int height, SWformat format, SWtype type, const void *data)
+void swTexImage2D(int width, int height, SWformat format, SWtype type, const void *pixels)
 {
     if (sw_immediate_is_active())
     {
@@ -4976,10 +5066,10 @@ void swTexImage2D(int width, int height, SWformat format, SWtype type, const voi
     int pixelFormat = sw_pixel_get_format(format, type);
     if (pixelFormat <= SW_PIXELFORMAT_UNKNOWN) { RLSW.errCode = SW_INVALID_ENUM; return; }
 
-    (void)sw_texture_alloc(RLSW.boundTexture, data, width, height, pixelFormat);
+    (void)sw_texture_alloc(RLSW.boundTexture, pixels, width, height, pixelFormat);
 }
 
-void swTexSubImage2D(GLint x, GLint y, GLsizei width, GLsizei height, GLenum format, GLenum type, const void *pixels)
+void swTexSubImage2D(int x, int y, int width, int height, SWformat format, SWtype type, const void *pixels)
 {
     if (sw_immediate_is_active())
     {
@@ -5056,6 +5146,22 @@ void swTexSubImage2D(GLint x, GLint y, GLsizei width, GLsizei height, GLenum for
     }
 
     RLSW.boundTexture->alpha = alphaFound? SW_PIXELFORMAT_ALPHA[srcPixelFormat] : SW_PIXEL_ALPHA_NONE;
+}
+
+// Get pixel data from currently bound texture
+void swGetTexImage(SWformat format, SWtype type, void *pixels)
+{
+    if (sw_immediate_is_active()) { RLSW.errCode = SW_INVALID_OPERATION; return; }
+    if ((RLSW.boundTexture == NULL) || (RLSW.boundTexture->pixels == NULL) || (pixels == NULL)) return;
+
+    sw_pixelformat_t pFormat = (sw_pixelformat_t)sw_pixel_get_format(format, type);
+    if (pFormat <= SW_PIXELFORMAT_UNKNOWN) { RLSW.errCode = SW_INVALID_ENUM; return; }
+
+    const sw_texture_t *tex = RLSW.boundTexture;
+    if (!sw_texture_read_region(pixels, tex->width*SW_PIXELFORMAT_SIZE[pFormat], tex, 0, 0, tex->width, tex->height, pFormat))
+    {
+        RLSW.errCode = SW_INVALID_OPERATION;
+    }
 }
 
 void swTexParameteri(int param, int value)

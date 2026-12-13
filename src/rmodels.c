@@ -175,9 +175,6 @@ static Model LoadVOX(const char *filename);     // Load VOX mesh data
 static Model LoadM3D(const char *filename);     // Load M3D mesh data
 static ModelAnimation *LoadModelAnimationsM3D(const char *fileName, int *animCount);   // Load M3D animation data
 #endif
-#if SUPPORT_FILEFORMAT_OBJ || SUPPORT_FILEFORMAT_MTL
-static void ProcessMaterialsOBJ(Material *rayMaterials, tinyobj_material_t *materials, int materialCount);  // Process obj materials
-#endif
 
 // Update model vertex data (positions and normals)
 static void UpdateModelAnimationVertexBuffers(Model model);
@@ -1110,6 +1107,7 @@ void DrawGrid(int slices, float spacing)
 }
 
 // Load model from files (mesh and material)
+// NOTE: Dependant on [rcore]: IsFileExtension()
 Model LoadModel(const char *fileName)
 {
     Model model = { 0 };
@@ -1967,6 +1965,7 @@ void UnloadMesh(Mesh mesh)
 }
 
 // Export mesh data to file
+// NOTE: Dependant on [rcore]: SaveFileText(), IsFileExtension()
 bool ExportMesh(Mesh mesh, const char *fileName)
 {
     bool result = false;
@@ -2155,43 +2154,8 @@ bool ExportMeshAsCode(Mesh mesh, const char *fileName)
     return result;
 }
 
-#if SUPPORT_FILEFORMAT_OBJ || SUPPORT_FILEFORMAT_MTL
-// Process obj materials
-static void ProcessMaterialsOBJ(Material *materials, tinyobj_material_t *mats, int materialCount)
-{
-    // Init model mats
-    for (int m = 0; m < materialCount; m++)
-    {
-        // Init material to default
-        // NOTE: Uses default shader, which only supports MATERIAL_MAP_DIFFUSE
-        materials[m] = LoadMaterialDefault();
-
-        if (mats == NULL) continue;
-
-        // Get default texture, in case no texture is defined
-        // NOTE: rlgl default texture is a 1x1 pixel UNCOMPRESSED_R8G8B8A8
-        materials[m].maps[MATERIAL_MAP_DIFFUSE].texture = (Texture2D){ rlGetTextureIdDefault(), 1, 1, 1, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8 };
-
-        if (mats[m].diffuse_texname != NULL) materials[m].maps[MATERIAL_MAP_DIFFUSE].texture = LoadTexture(mats[m].diffuse_texname);  //char *diffuse_texname; // map_Kd
-        else materials[m].maps[MATERIAL_MAP_DIFFUSE].color = (Color){ (unsigned char)(mats[m].diffuse[0]*255.0f), (unsigned char)(mats[m].diffuse[1]*255.0f), (unsigned char)(mats[m].diffuse[2]*255.0f), 255 }; //float diffuse[3];
-        materials[m].maps[MATERIAL_MAP_DIFFUSE].value = 0.0f;
-
-        if (mats[m].specular_texname != NULL) materials[m].maps[MATERIAL_MAP_SPECULAR].texture = LoadTexture(mats[m].specular_texname);  //char *specular_texname; // map_Ks
-        materials[m].maps[MATERIAL_MAP_SPECULAR].color = (Color){ (unsigned char)(mats[m].specular[0]*255.0f), (unsigned char)(mats[m].specular[1]*255.0f), (unsigned char)(mats[m].specular[2]*255.0f), 255 }; //float specular[3];
-        materials[m].maps[MATERIAL_MAP_SPECULAR].value = 0.0f;
-
-        if (mats[m].bump_texname != NULL) materials[m].maps[MATERIAL_MAP_NORMAL].texture = LoadTexture(mats[m].bump_texname);  //char *bump_texname; // map_bump, bump
-        materials[m].maps[MATERIAL_MAP_NORMAL].color = WHITE;
-        materials[m].maps[MATERIAL_MAP_NORMAL].value = mats[m].shininess;
-
-        materials[m].maps[MATERIAL_MAP_EMISSION].color = (Color){ (unsigned char)(mats[m].emission[0]*255.0f), (unsigned char)(mats[m].emission[1]*255.0f), (unsigned char)(mats[m].emission[2]*255.0f), 255 }; //float emission[3];
-
-        if (mats[m].displacement_texname != NULL) materials[m].maps[MATERIAL_MAP_HEIGHT].texture = LoadTexture(mats[m].displacement_texname);  //char *displacement_texname; // disp
-    }
-}
-#endif
-
 // Load materials from model file
+// NOTE: Dependant on [rcore]: IsFileExtension()
 Material *LoadMaterials(const char *fileName, int *materialCount)
 {
     Material *materials = NULL;
@@ -2206,7 +2170,36 @@ Material *LoadMaterials(const char *fileName, int *materialCount)
         if (result != TINYOBJ_SUCCESS) TRACELOG(LOG_WARNING, "MATERIAL: [%s] Failed to parse materials file", fileName);
 
         materials = (Material *)RL_CALLOC(count, sizeof(Material));
-        ProcessMaterialsOBJ(materials, mats, count);
+
+        // Process obj materials
+        for (int m = 0; m < count; m++)
+        {
+            // Init material to default
+            // NOTE: Uses default shader, which only supports MATERIAL_MAP_DIFFUSE
+            materials[m] = LoadMaterialDefault();
+
+            if (mats == NULL) continue;
+
+            // Get default texture, in case no texture is defined
+            // NOTE: rlgl default texture is a 1x1 pixel UNCOMPRESSED_R8G8B8A8
+            materials[m].maps[MATERIAL_MAP_DIFFUSE].texture = (Texture2D){ rlGetTextureIdDefault(), 1, 1, 1, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8 };
+
+            if (mats[m].diffuse_texname != NULL) materials[m].maps[MATERIAL_MAP_DIFFUSE].texture = LoadTexture(mats[m].diffuse_texname);  //char *diffuse_texname; // map_Kd
+            else materials[m].maps[MATERIAL_MAP_DIFFUSE].color = (Color){ (unsigned char)(mats[m].diffuse[0]*255.0f), (unsigned char)(mats[m].diffuse[1]*255.0f), (unsigned char)(mats[m].diffuse[2]*255.0f), 255 }; //float diffuse[3];
+            materials[m].maps[MATERIAL_MAP_DIFFUSE].value = 0.0f;
+
+            if (mats[m].specular_texname != NULL) materials[m].maps[MATERIAL_MAP_SPECULAR].texture = LoadTexture(mats[m].specular_texname);  //char *specular_texname; // map_Ks
+            materials[m].maps[MATERIAL_MAP_SPECULAR].color = (Color){ (unsigned char)(mats[m].specular[0]*255.0f), (unsigned char)(mats[m].specular[1]*255.0f), (unsigned char)(mats[m].specular[2]*255.0f), 255 }; //float specular[3];
+            materials[m].maps[MATERIAL_MAP_SPECULAR].value = 0.0f;
+
+            if (mats[m].bump_texname != NULL) materials[m].maps[MATERIAL_MAP_NORMAL].texture = LoadTexture(mats[m].bump_texname);  //char *bump_texname; // map_bump, bump
+            materials[m].maps[MATERIAL_MAP_NORMAL].color = WHITE;
+            materials[m].maps[MATERIAL_MAP_NORMAL].value = mats[m].shininess;
+
+            materials[m].maps[MATERIAL_MAP_EMISSION].color = (Color){ (unsigned char)(mats[m].emission[0]*255.0f), (unsigned char)(mats[m].emission[1]*255.0f), (unsigned char)(mats[m].emission[2]*255.0f), 255 }; //float emission[3];
+
+            if (mats[m].displacement_texname != NULL) materials[m].maps[MATERIAL_MAP_HEIGHT].texture = LoadTexture(mats[m].displacement_texname);  //char *displacement_texname; // disp
+        }
 
         tinyobj_materials_free(mats, count);
     }
@@ -2287,6 +2280,7 @@ void SetModelMeshMaterial(Model *model, int meshId, int materialId)
 }
 
 // Load model animations from file
+// NOTE: Dependant on [rcore]: IsFileExtension()
 ModelAnimation *LoadModelAnimations(const char *fileName, int *animCount)
 {
     ModelAnimation *animations = NULL;
@@ -4494,8 +4488,8 @@ static Model LoadOBJ(const char *fileName)
     tinyobj_shape_t *objShapes = NULL;
     unsigned int objShapeCount = 0;
 
-    tinyobj_material_t *objMaterials = NULL;
-    unsigned int objMaterialCount = 0;
+    tinyobj_material_t *mats = NULL;
+    unsigned int matCount = 0;
 
     Model model = { 0 };
     model.transform = MatrixIdentity();
@@ -4516,7 +4510,7 @@ static Model LoadOBJ(const char *fileName)
     unsigned int dataSize = (unsigned int)strlen(fileText);
 
     unsigned int flags = TINYOBJ_FLAG_TRIANGULATE;
-    int ret = tinyobj_parse_obj(&objAttributes, &objShapes, &objShapeCount, &objMaterials, &objMaterialCount, fileText, dataSize, flags);
+    int ret = tinyobj_parse_obj(&objAttributes, &objShapes, &objShapeCount, &mats, &matCount, fileText, dataSize, flags);
 
     if (ret != TINYOBJ_SUCCESS)
     {
@@ -4561,10 +4555,10 @@ static Model LoadOBJ(const char *fileName)
     model.meshCount = meshIndex + 1;
     model.meshes = (Mesh *)RL_CALLOC(model.meshCount, sizeof(Mesh));
 
-    if (objMaterialCount > 0)
+    if (matCount > 0)
     {
-        model.materialCount = objMaterialCount;
-        model.materials = (Material *)RL_CALLOC(objMaterialCount, sizeof(Material));
+        model.materialCount = matCount;
+        model.materials = (Material *)RL_CALLOC(matCount, sizeof(Material));
     }
     else // Allocate at least one material
     {
@@ -4599,17 +4593,13 @@ static Model LoadOBJ(const char *fileName)
 
             newMesh = true;
         }
-        else if ((lastMaterial != -1) && (objAttributes.material_ids[faceId] != lastMaterial))
-        {
-            newMesh = true;
-        }
+        else if ((lastMaterial != -1) && (objAttributes.material_ids[faceId] != lastMaterial)) newMesh = true;
 
         lastMaterial = objAttributes.material_ids[faceId];
 
         if (newMesh)
         {
             localMeshVertexCounts[meshIndex] = localMeshVertexCount;
-
             localMeshVertexCount = 0;
             meshIndex++;
         }
@@ -4680,7 +4670,7 @@ static Model LoadOBJ(const char *fileName)
         }
 
         int matId = 0;
-        if ((lastMaterial >= 0) && (lastMaterial < (int)objMaterialCount)) matId = lastMaterial;
+        if ((lastMaterial >= 0) && (lastMaterial < (int)matCount)) matId = lastMaterial;
 
         model.meshMaterial[meshIndex] = matId;
 
@@ -4720,12 +4710,43 @@ static Model LoadOBJ(const char *fileName)
         }
     }
 
-    if (objMaterialCount > 0) ProcessMaterialsOBJ(model.materials, objMaterials, objMaterialCount);
+    if (mats > 0) 
+    {
+        // Process obj materials
+        for (int m = 0; m < matCount; m++)
+        {
+            // Init material to default
+            // NOTE: Uses default shader, which only supports MATERIAL_MAP_DIFFUSE
+            model.materials[m] = LoadMaterialDefault();
+
+            if (mats == NULL) continue;
+
+            // Get default texture, in case no texture is defined
+            // NOTE: rlgl default texture is a 1x1 pixel UNCOMPRESSED_R8G8B8A8
+            model.materials[m].maps[MATERIAL_MAP_DIFFUSE].texture = (Texture2D){ rlGetTextureIdDefault(), 1, 1, 1, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8 };
+
+            if (mats[m].diffuse_texname != NULL) model.materials[m].maps[MATERIAL_MAP_DIFFUSE].texture = LoadTexture(mats[m].diffuse_texname);  //char *diffuse_texname; // map_Kd
+            else model.materials[m].maps[MATERIAL_MAP_DIFFUSE].color = (Color){ (unsigned char)(mats[m].diffuse[0]*255.0f), (unsigned char)(mats[m].diffuse[1]*255.0f), (unsigned char)(mats[m].diffuse[2]*255.0f), 255 }; //float diffuse[3];
+            model.materials[m].maps[MATERIAL_MAP_DIFFUSE].value = 0.0f;
+
+            if (mats[m].specular_texname != NULL) model.materials[m].maps[MATERIAL_MAP_SPECULAR].texture = LoadTexture(mats[m].specular_texname);  //char *specular_texname; // map_Ks
+            model.materials[m].maps[MATERIAL_MAP_SPECULAR].color = (Color){ (unsigned char)(mats[m].specular[0]*255.0f), (unsigned char)(mats[m].specular[1]*255.0f), (unsigned char)(mats[m].specular[2]*255.0f), 255 }; //float specular[3];
+            model.materials[m].maps[MATERIAL_MAP_SPECULAR].value = 0.0f;
+
+            if (mats[m].bump_texname != NULL) model.materials[m].maps[MATERIAL_MAP_NORMAL].texture = LoadTexture(mats[m].bump_texname);  //char *bump_texname; // map_bump, bump
+            model.materials[m].maps[MATERIAL_MAP_NORMAL].color = WHITE;
+            model.materials[m].maps[MATERIAL_MAP_NORMAL].value = mats[m].shininess;
+
+            model.materials[m].maps[MATERIAL_MAP_EMISSION].color = (Color){ (unsigned char)(mats[m].emission[0]*255.0f), (unsigned char)(mats[m].emission[1]*255.0f), (unsigned char)(mats[m].emission[2]*255.0f), 255 }; //float emission[3];
+
+            if (mats[m].displacement_texname != NULL) model.materials[m].maps[MATERIAL_MAP_HEIGHT].texture = LoadTexture(mats[m].displacement_texname);  //char *displacement_texname; // disp
+        }
+    }
     else model.materials[0] = LoadMaterialDefault(); // Set default material for the mesh
 
     tinyobj_attrib_free(&objAttributes);
     tinyobj_shapes_free(objShapes, objShapeCount);
-    tinyobj_materials_free(objMaterials, objMaterialCount);
+    tinyobj_materials_free(mats, matCount);
 
     // Restore current working directory
     if (CHDIR(currentDir) != 0)
@@ -4739,6 +4760,7 @@ static Model LoadOBJ(const char *fileName)
 
 #if SUPPORT_FILEFORMAT_IQM
 // Load IQM mesh data
+// NOTE: Dependant on [rcore]: LoadFileData(), UnloadFileData()
 static Model LoadIQM(const char *fileName)
 {
     #define IQM_MAGIC        "INTERQUAKEMODEL"  // IQM file magic number
@@ -5117,6 +5139,7 @@ static Model LoadIQM(const char *fileName)
 }
 
 // Load IQM animation data
+// NOTE: Dependant on [rcore]: LoadFileData(), UnloadFileData()
 static ModelAnimation *LoadModelAnimationsIQM(const char *fileName, int *animCount)
 {
     #define IQM_MAGIC       "INTERQUAKEMODEL"   // IQM file magic number
@@ -5355,6 +5378,7 @@ static ModelAnimation *LoadModelAnimationsIQM(const char *fileName, int *animCou
 
 #if SUPPORT_FILEFORMAT_GLTF
 // Load file data callback for cgltf
+// NOTE: Dependant on [rcore]: LoadFileData(), UnloadFileData()
 static cgltf_result LoadFileGLTFCallback(const struct cgltf_memory_options *memoryOptions, const struct cgltf_file_options *fileOptions, const char *path, cgltf_size *size, void **data)
 {
     int filesize;
@@ -5485,6 +5509,7 @@ static BoneInfo *LoadBoneInfoGLTF(cgltf_skin skin, unsigned int *boneCount)
 }
 
 // Load glTF file into model struct, .gltf and .glb supported
+// NOTE: Dependant on [rcore]: LoadFileData(), UnloadFileData()
 static Model LoadGLTF(const char *fileName)
 {
     /*********************************************************************************************
@@ -6605,6 +6630,8 @@ static bool GetPoseAtTimeGLTF(cgltf_interpolation_type interpolationType, cgltf_
 
 #define GLTF_FRAMERATE 60.0f    // glTF animation framerate (frames per second)
 
+// Load GLTF model animations
+// NOTE: Dependant on [rcore]: LoadFileData(), UnloadFileData()
 static ModelAnimation *LoadModelAnimationsGLTF(const char *fileName, int *animCount)
 {
     // glTF file loading
@@ -6819,6 +6846,7 @@ static ModelAnimation *LoadModelAnimationsGLTF(const char *fileName, int *animCo
 
 #if SUPPORT_FILEFORMAT_VOX
 // Load VOX (MagicaVoxel) mesh data
+// NOTE: Dependant on [rcore]: LoadFileData(), UnloadFileData()
 static Model LoadVOX(const char *fileName)
 {
     Model model = { 0 };
@@ -6924,6 +6952,7 @@ static Model LoadVOX(const char *fileName)
 
 #if SUPPORT_FILEFORMAT_M3D
 // Hook LoadFileData()/UnloadFileData() calls to M3D loaders
+// NOTE: Dependant on [rcore]: LoadFileData(), UnloadFileData()
 unsigned char *m3d_loaderhook(char *fn, unsigned int *len) { return LoadFileData((const char *)fn, (int *)len); }
 void m3d_freehook(void *data) { UnloadFileData((unsigned char *)data); }
 
@@ -7280,6 +7309,7 @@ static Model LoadM3D(const char *fileName)
 #define M3D_ANIMDELAY 17    // Animation frames delay, (~1000 ms/60 FPS = 16.666666 ms)
 
 // Load M3D animation data
+// NOTE: Dependant on [rcore]: LoadFileData(), UnloadFileData()
 static ModelAnimation *LoadModelAnimationsM3D(const char *fileName, int *animCount)
 {
     ModelAnimation *animations = NULL;
