@@ -43,6 +43,7 @@
 #include "vauth/vauth.h"
 #include "vtls/keylog.h"
 #include "vtls/hostcheck.h"
+#include "slist.h"
 #include "transfer.h"
 #include "multiif.h"
 #include "curlx/strerr.h"
@@ -1726,16 +1727,13 @@ static struct curl_slist *ossl_engines_list(struct Curl_easy *data)
 {
   struct curl_slist *list = NULL;
 #ifdef USE_OPENSSL_ENGINE
-  struct curl_slist *beg;
   ENGINE *e;
 
   for(e = ENGINE_get_first(); e; e = ENGINE_get_next(e)) {
-    beg = curl_slist_append(list, ENGINE_get_id(e));
-    if(!beg) {
-      curl_slist_free_all(list);
+    if(Curl_slist_add(&list, ENGINE_get_id(e))) {
+      Curl_slist_safefree(&list);
       return NULL;
     }
-    list = beg;
   }
 #endif
   (void)data;
@@ -2069,14 +2067,14 @@ static CURLcode ossl_verifyhost(struct Curl_easy *data,
   (void)conn;
   switch(peer->type) {
   case CURL_SSL_PEER_IPV4:
-    if(!curlx_inet_pton(AF_INET, peer->origin->hostname, &addr))
+    if(!curlx_inet_pton(PTON_V4, peer->origin->hostname, &addr))
       return CURLE_PEER_FAILED_VERIFICATION;
     target = GEN_IPADD;
     addrlen = sizeof(struct in_addr);
     break;
 #ifdef USE_IPV6
   case CURL_SSL_PEER_IPV6:
-    if(!curlx_inet_pton(AF_INET6, peer->origin->hostname, &addr))
+    if(!curlx_inet_pton(PTON_V6, peer->origin->hostname, &addr))
       return CURLE_PEER_FAILED_VERIFICATION;
     target = GEN_IPADD;
     addrlen = sizeof(struct in6_addr);
@@ -3878,8 +3876,10 @@ CURLcode Curl_ossl_ctx_init(struct ossl_ctx *octx,
   SSL_CTX_set_mode(octx->ssl_ctx, SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
   /* Prevent OpenSSL from receiving more records from the BIO when
    * TLS Meta records (like Session Tickets) are encountered. A server
-   * can stall us with only sending tickets and no data, otherwise. */
-  SSL_CTX_clear_mode(octx->ssl_ctx, SSL_MODE_AUTO_RETRY);
+   * can stall us with only sending tickets and no data, otherwise.
+   * Not for QUIC, where all post-handshake messages need processing. */
+  if(peer->transport != TRNSPRT_QUIC)
+    SSL_CTX_clear_mode(octx->ssl_ctx, SSL_MODE_AUTO_RETRY);
 
   ciphers = conn_config->cipher_list;
   if(!ciphers && (peer->transport != TRNSPRT_QUIC))
@@ -4042,6 +4042,19 @@ void Curl_ossl_report_handshake(struct Curl_easy *data, struct ossl_ctx *octx)
     negotiated_group_name =
       OBJ_nid2sn(SSL_get_negotiated_group(octx->ssl) & 0x0000FFFF);
 #endif
+#elif defined(OPENSSL_IS_AWSLC)
+    SSL_get_peer_signature_type_nid(octx->ssl, &psigtype_nid);
+    negotiated_group_name =
+      SSL_get_group_name(SSL_get_group_id(octx->ssl));
+    {
+      uint16_t sigalg = SSL_get_peer_signature_algorithm(octx->ssl);
+      /* RSA-PSS: AWS-LC reports the key type, OpenSSL the signature type. */
+      if(sigalg && SSL_is_signature_algorithm_rsa_pss(sigalg))
+        psigtype_nid = EVP_PKEY_RSA_PSS;
+    }
+#elif defined(OPENSSL_IS_BORINGSSL)
+    negotiated_group_name =
+      SSL_get_group_name(SSL_get_group_id(octx->ssl));
 #endif
 
     /* Informational message */
@@ -4860,6 +4873,25 @@ CURLcode Curl_ossl_check_peer_cert(struct Curl_cfilter *cf,
       infof(data, "SSL certificate verified via Apple SecTrust.");
       ssl_config->certverifyresult = X509_V_OK;
       verified = TRUE;
+      /* If we have a TLSv1.2 or earlier session, it was delivered by
+       * OpenSSL before the SecTrust verification and carries the wrong
+       * verify properties.
+       * Add it again, replacing it with the correct values. */
+      if(!octx->reused_session && (SSL_version(octx->ssl) < TLS1_3_VERSION)) {
+        SSL_SESSION *session = SSL_get1_session(octx->ssl);
+        if(session) {
+          struct ssl_connect_data *connssl = cf->ctx;
+          struct Curl_ssl_session *our_session = NULL;
+          Curl_ossl_add_session(cf, data, octx, peer->scache_key,
+                                session, connssl->negotiated.alpn,
+                                NULL, 0, &our_session);
+          if(our_session) { /* remember current TLS session */
+            Curl_ssl_session_destroy(connssl->session);
+            connssl->session = our_session;
+          }
+          SSL_SESSION_free(session);
+        }
+      }
     }
   }
 #endif

@@ -244,7 +244,7 @@ CURLcode Curl_hsts_parse(struct hsts *h, const char *hostname,
   time_t now = time(NULL);
   size_t hlen = strlen(hostname);
 
-  if(Curl_host_is_ipnum(hostname))
+  if(Curl_is_ipaddr(hostname))
     /* "explicit IP address identification of all forms is excluded."
        / RFC 6797 */
     return CURLE_OK;
@@ -411,7 +411,7 @@ CURLcode Curl_hsts_save(struct Curl_easy *data, struct hsts *h,
   if(!file && h->filename)
     file = h->filename;
 
-  if((h->flags & CURLHSTS_READONLYFILE) || !file || !file[0])
+  if((data->state.hsts_flags & CURLHSTS_READONLYFILE) || !file || !file[0])
     /* marked as read-only, no file or zero length filename */
     goto skipsave;
 
