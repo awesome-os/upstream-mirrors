@@ -117,6 +117,9 @@ the system volume, AMFI is patched and SIP relaxed, and memory access is slower 
    (`/lib/firmware/xnu/kc.bin`) with Apple's kexts from macOS 27.2's kernelcache (`scripts/kclink`), when that is at
    `~/w/dvm/out/kc/kc27.bin`; without it no collection is linked. It comes from Apple's IPSW:
    `python3 scripts/apple-kc/im4p.py URL ~/w/dvm/out/kc/kc27.bin`, the URL in `~/w/dvm/configs/macos-27.2-26B123.json`.
+   `XNU_ASSERTIONS=0 scripts/vm-xnu-rebuild.sh` builds the kernel without `assert()`, read-write lock owner records and
+   proc reference backtraces (`xnu-patches/options/no-assertions.patch`): system calls, faults and process creation
+   cost less, and a kernel bug shows later and with less to go by.
    To link that collection without building anything, `scripts/apple-kc/link.sh`, on the machine that runs `xnu.ko`,
    takes a kit of the built kernel and kexts and macOS 27.2's kernelcache, read from Apple's IPSW
    ([docs/free-kc.md](docs/free-kc.md)).
@@ -128,7 +131,8 @@ the system volume, AMFI is patched and SIP relaxed, and memory access is slower 
    `scripts/xnulinux-boot.sh` (on the arm64 Linux host): builds `fki.ko` and `xnu.ko` against the running kernel, brings
    up the network (and the GPU bridge when there is a render node) and boots the hosted system. Its console is
    `scripts/xnu-console.sh`, its screen `tools/hosted/fb2png.py`, input `tools/hosted/xnu-input.py`, and live WebRTC
-   stream `tools/hosted/xnu-stream.py`. On a bare-metal
+   stream `tools/hosted/xnu-stream.py`; `tools/hosted/xnu-vt` puts it on a virtual terminal of the host's own display
+   ([docs/display.md](docs/display.md)). On a bare-metal
    host (such as a DGX Spark), set the carve-out (`mem=`, `carve_base=`, `carve_mb=`) to fit the machine's physical
    memory layout; its GPU needs virglrenderer installed before `xnudrmd` is built (`tools/dgx-spark/README.md`), or
    `GPU=off`.
