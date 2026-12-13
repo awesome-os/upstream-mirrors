@@ -1,14 +1,14 @@
 {
   "schema": "awesome-os-sparse-mirrors-v1",
-  "updated_at": "2026-12-06T10:06:51.547Z",
+  "updated_at": "2026-12-13T15:33:10.485Z",
   "mirrors": [
     {
       "name": "boringssl",
       "branch": "mirror/boringssl",
       "upstream_url": "https://boringssl.googlesource.com/boringssl",
-      "upstream_sha": "3ee9d4f",
-      "files": 4564,
-      "size": "239M"
+      "upstream_sha": "a6b31b9",
+      "files": 4579,
+      "size": "240M"
     },
     {
       "name": "brotli",
@@ -22,15 +22,15 @@
       "name": "libwebp",
       "branch": "mirror/libwebp",
       "upstream_url": "https://chromium.googlesource.com/webm/libwebp",
-      "upstream_sha": "7d2ef0b",
-      "files": 294,
+      "upstream_sha": "ad9b751",
+      "files": 296,
       "size": "7.7M"
     },
     {
       "name": "zlib-ng",
       "branch": "mirror/zlib-ng",
       "upstream_url": "https://github.com/zlib-ng/zlib-ng.git",
-      "upstream_sha": "0f17ce7",
+      "upstream_sha": "cb700d7",
       "files": 274,
       "size": "3.0M"
     },
@@ -46,7 +46,7 @@
       "name": "freetype",
       "branch": "mirror/freetype",
       "upstream_url": "https://gitlab.freedesktop.org/freetype/freetype.git",
-      "upstream_sha": "f5e0fe1",
+      "upstream_sha": "8b95290",
       "files": 717,
       "size": "11M"
     },
@@ -54,7 +54,7 @@
       "name": "harfbuzz",
       "branch": "mirror/harfbuzz",
       "upstream_url": "https://github.com/harfbuzz/harfbuzz.git",
-      "upstream_sha": "7b50f12",
+      "upstream_sha": "7fbdeed",
       "files": 768,
       "size": "17M"
     },
@@ -62,7 +62,7 @@
       "name": "libjpeg-turbo",
       "branch": "mirror/libjpeg-turbo",
       "upstream_url": "https://github.com/libjpeg-turbo/libjpeg-turbo.git",
-      "upstream_sha": "33a062f",
+      "upstream_sha": "fe59833",
       "files": 499,
       "size": "9.0M"
     },
@@ -70,7 +70,7 @@
       "name": "expat",
       "branch": "mirror/expat",
       "upstream_url": "https://github.com/libexpat/libexpat.git",
-      "upstream_sha": "a623cd8",
+      "upstream_sha": "28488cf",
       "files": 206,
       "size": "131M"
     },
@@ -78,7 +78,7 @@
       "name": "lz4",
       "branch": "mirror/lz4",
       "upstream_url": "https://github.com/lz4/lz4.git",
-      "upstream_sha": "e04b4e2",
+      "upstream_sha": "da52699",
       "files": 129,
       "size": "1.8M"
     },
@@ -86,7 +86,7 @@
       "name": "libdeflate",
       "branch": "mirror/libdeflate",
       "upstream_url": "https://github.com/ebiggers/libdeflate.git",
-      "upstream_sha": "d168ceb",
+      "upstream_sha": "01c8a30",
       "files": 100,
       "size": "1.3M"
     },
@@ -110,7 +110,7 @@
       "name": "libffi",
       "branch": "mirror/libffi",
       "upstream_url": "https://github.com/libffi/libffi.git",
-      "upstream_sha": "0051b11",
+      "upstream_sha": "1a4d0e1",
       "files": 546,
       "size": "4.6M"
     },
@@ -118,7 +118,7 @@
       "name": "mbedtls",
       "branch": "mirror/mbedtls",
       "upstream_url": "https://github.com/Mbed-TLS/mbedtls.git",
-      "upstream_sha": "ae4c2b2",
+      "upstream_sha": "597f393",
       "files": 228,
       "size": "4.3M"
     },
@@ -126,7 +126,7 @@
       "name": "curl",
       "branch": "mirror/curl",
       "upstream_url": "https://github.com/curl/curl.git",
-      "upstream_sha": "fb33362",
+      "upstream_sha": "b7510ab",
       "files": 698,
       "size": "9.9M"
     },
@@ -142,7 +142,7 @@
       "name": "raylib",
       "branch": "mirror/raylib",
       "upstream_url": "https://github.com/raysan5/raylib.git",
-      "upstream_sha": "c7cb7fb",
+      "upstream_sha": "1afdde7",
       "files": 518,
       "size": "27M"
     },
@@ -150,7 +150,7 @@
       "name": "tcc",
       "branch": "mirror/tcc",
       "upstream_url": "https://github.com/TinyCC/tinycc.git",
-      "upstream_sha": "79ba990",
+      "upstream_sha": "04a3576",
       "files": 192,
       "size": "4.4M"
     },
@@ -158,7 +158,7 @@
       "name": "ada",
       "branch": "mirror/ada",
       "upstream_url": "https://github.com/ada-url/ada.git",
-      "upstream_sha": "e18f20a",
+      "upstream_sha": "6c66ee7",
       "files": 120,
       "size": "2.1M"
     },
@@ -166,7 +166,7 @@
       "name": "simdutf",
       "branch": "mirror/simdutf",
       "upstream_url": "https://github.com/simdutf/simdutf.git",
-      "upstream_sha": "1ae753a",
+      "upstream_sha": "a0b2c78",
       "files": 412,
       "size": "5.9M"
     },
@@ -174,7 +174,7 @@
       "name": "electron",
       "branch": "mirror/electron",
       "upstream_url": "https://github.com/electron/electron.git",
-      "upstream_sha": "ec6e049",
+      "upstream_sha": "d68d43e",
       "files": 560,
       "size": "14M"
     },
@@ -182,7 +182,7 @@
       "name": "vscode",
       "branch": "mirror/vscode",
       "upstream_url": "https://github.com/microsoft/vscode.git",
-      "upstream_sha": "3a1b4ed",
+      "upstream_sha": "b282b1a",
       "files": 258,
       "size": "3.0M"
     },
@@ -190,15 +190,15 @@
       "name": "theia",
       "branch": "mirror/theia",
       "upstream_url": "https://github.com/eclipse-theia/theia.git",
-      "upstream_sha": "8a9ee7f",
-      "files": 28,
-      "size": "204K"
+      "upstream_sha": "d4adb12",
+      "files": 26,
+      "size": "196K"
     },
     {
       "name": "adblock-rust",
       "branch": "mirror/adblock-rust",
       "upstream_url": "https://github.com/brave/adblock-rust.git",
-      "upstream_sha": "c4fb340",
+      "upstream_sha": "9e7edab",
       "files": 46,
       "size": "708K"
     },
@@ -206,9 +206,9 @@
       "name": "xnulinux",
       "branch": "mirror/xnulinux",
       "upstream_url": "https://github.com/AFK-surf/xnulinux.git",
-      "upstream_sha": "448198f",
+      "upstream_sha": "ed27e1a",
       "files": 39,
-      "size": "336K"
+      "size": "340K"
     }
   ]
 }
