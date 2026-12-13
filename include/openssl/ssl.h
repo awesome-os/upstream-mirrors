@@ -107,6 +107,12 @@ OPENSSL_EXPORT void SSL_free(SSL *ssl);
 // one.
 OPENSSL_EXPORT SSL_CTX *SSL_get_SSL_CTX(const SSL *ssl);
 
+// SSL_get0_session_cache_context returns the `SSL_CTX` which `ssl` uses for
+// session caching and related callbacks. This is the context passed to
+// `SSL_new` and is not changed by `SSL_set_SSL_CTX`. The returned pointer is
+// non-owning and remains valid for the lifetime of `ssl`.
+OPENSSL_EXPORT SSL_CTX *SSL_get0_session_cache_context(const SSL *ssl);
+
 // SSL_set_connect_state configures `ssl` to be a client.
 OPENSSL_EXPORT void SSL_set_connect_state(SSL *ssl);
 
@@ -3999,10 +4005,11 @@ OPENSSL_EXPORT const uint8_t *SSL_CREDENTIAL_get0_pre_shared_key_id(
 // The callback is passed the identity hint in `hint` or NULL if none was
 // provided. It should select a PSK identity and write the identity and the
 // corresponding PSK to `identity` and `psk`, respectively. The identity is
-// written as a NUL-terminated C string of length (excluding the NUL terminator)
-// at most `max_identity_len`. The PSK's length must be at most `max_psk_len`.
-// The callback returns the length of the PSK or 0 if no suitable identity was
-// found.
+// written as a NUL-terminated C string. `identity` has space for
+// `max_identity_len` bytes, including the NUL terminator, so the identity's
+// length (excluding the NUL terminator) must be less than `max_identity_len`.
+// The PSK's length must be at most `max_psk_len`. The callback returns the
+// length of the PSK or 0 if no suitable identity was found.
 OPENSSL_EXPORT void SSL_CTX_set_psk_client_callback(
     SSL_CTX *ctx, unsigned (*cb)(SSL *ssl, const char *hint, char *identity,
                                  unsigned max_identity_len, uint8_t *psk,

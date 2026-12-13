@@ -66,6 +66,7 @@ boringssl_bcm_internal_headers := \
   crypto/fipsmodule/ec/oct.cc.inc \
   crypto/fipsmodule/ec/p256-nistz.cc.inc \
   crypto/fipsmodule/ec/p256.cc.inc \
+  crypto/fipsmodule/ec/p384-nistz.cc.inc \
   crypto/fipsmodule/ec/scalar.cc.inc \
   crypto/fipsmodule/ec/simple.cc.inc \
   crypto/fipsmodule/ec/simple_mul.cc.inc \
@@ -158,6 +159,11 @@ boringssl_bcm_sources_asm := \
   gen/bcm/p256_beeu-armv8-asm-win.S \
   gen/bcm/p256_beeu-x86_64-asm-apple.S \
   gen/bcm/p256_beeu-x86_64-asm-linux.S \
+  gen/bcm/p384-armv8-asm-apple.S \
+  gen/bcm/p384-armv8-asm-linux.S \
+  gen/bcm/p384-armv8-asm-win.S \
+  gen/bcm/p384-x86_64-asm-apple.S \
+  gen/bcm/p384-x86_64-asm-linux.S \
   gen/bcm/rdrand-x86_64-apple.S \
   gen/bcm/rdrand-x86_64-linux.S \
   gen/bcm/rsaz-avx2-apple.S \
@@ -217,6 +223,7 @@ boringssl_bcm_sources_nasm := \
   gen/bcm/ghash-x86_64-win.asm \
   gen/bcm/p256-x86_64-asm-win.asm \
   gen/bcm/p256_beeu-x86_64-asm-win.asm \
+  gen/bcm/p384-x86_64-asm-win.asm \
   gen/bcm/rdrand-x86_64-win.asm \
   gen/bcm/rsaz-avx2-win.asm \
   gen/bcm/sha1-586-win.asm \
@@ -654,6 +661,8 @@ boringssl_crypto_internal_headers := \
   crypto/fipsmodule/ec/p256-nistz-table.h \
   crypto/fipsmodule/ec/p256-nistz.h \
   crypto/fipsmodule/ec/p256_table.h \
+  crypto/fipsmodule/ec/p384-nistz-table.h \
+  crypto/fipsmodule/ec/p384-nistz.h \
   crypto/fipsmodule/ecdsa/internal.h \
   crypto/fipsmodule/entropy/internal.h \
   crypto/fipsmodule/keccak/internal.h \
@@ -776,6 +785,7 @@ boringssl_crypto_test_sources := \
   crypto/fipsmodule/ec/ec_test.cc \
   crypto/fipsmodule/ec/p256-nistz_test.cc \
   crypto/fipsmodule/ec/p256_test.cc \
+  crypto/fipsmodule/ec/p384-nistz_test.cc \
   crypto/fipsmodule/ecdsa/ecdsa_test.cc \
   crypto/fipsmodule/entropy/jitter_test.cc \
   crypto/fipsmodule/hkdf/hkdf_test.cc \
@@ -889,7 +899,9 @@ boringssl_crypto_test_data := \
   crypto/fipsmodule/cmac/cavp_aes192_cmac_tests.txt \
   crypto/fipsmodule/cmac/cavp_aes256_cmac_tests.txt \
   crypto/fipsmodule/ec/ec_scalar_base_mult_tests.txt \
+  crypto/fipsmodule/ec/ec_scalar_inv_tests.txt \
   crypto/fipsmodule/ec/p256-nistz_tests.txt \
+  crypto/fipsmodule/ec/p384-nistz_tests.txt \
   crypto/fipsmodule/ecdsa/ecdsa_sign_tests.txt \
   crypto/fipsmodule/ecdsa/ecdsa_verify_tests.txt \
   crypto/fipsmodule/keccak/keccak_tests.txt \
@@ -897,6 +909,7 @@ boringssl_crypto_test_data := \
   crypto/fipsmodule/rand/ctrdrbg_vectors.txt \
   crypto/hmac/hmac_tests.txt \
   crypto/hpke/hpke_test_vectors.txt \
+  crypto/hpke/hpke_test_vectors_edge_cases.txt \
   crypto/hpke/hpke_test_vectors_p384.txt \
   crypto/hpke/hpke_test_vectors_pq.txt \
   crypto/mldsa/mldsa_nist_keygen_44_tests.txt \
@@ -3009,13 +3022,66 @@ boringssl_rust_bssl_crypto_sources := \
   rust/bssl-crypto/src/slhdsa.rs \
   rust/bssl-crypto/src/test_helpers.rs \
   rust/bssl-crypto/src/tls12_prf.rs \
+  rust/bssl-crypto/src/tls_cbc.rs \
   rust/bssl-crypto/src/x25519.rs
 
 boringssl_rust_bssl_macros_sources := \
   rust/bssl-macros/src/lib.rs
 
+boringssl_rust_bssl_rustls_adapters_sources := \
+  rust/bssl-rustls-adapters/src/aead.rs \
+  rust/bssl-rustls-adapters/src/cipher_suites.rs \
+  rust/bssl-rustls-adapters/src/key_exchange.rs \
+  rust/bssl-rustls-adapters/src/key_exchange/mlkem.rs \
+  rust/bssl-rustls-adapters/src/lib.rs \
+  rust/bssl-rustls-adapters/src/pki.rs \
+  rust/bssl-rustls-adapters/src/prf.rs \
+  rust/bssl-rustls-adapters/src/sign.rs \
+  rust/bssl-rustls-adapters/src/tests.rs
+
 boringssl_rust_bssl_sys_sources := \
   rust/bssl-sys/src/lib.rs
+
+boringssl_rust_bssl_tls_sources := \
+  rust/bssl-tls/src/alerts.rs \
+  rust/bssl-tls/src/alpn.rs \
+  rust/bssl-tls/src/ciphers.rs \
+  rust/bssl-tls/src/config.rs \
+  rust/bssl-tls/src/connection.rs \
+  rust/bssl-tls/src/connection/alpn.rs \
+  rust/bssl-tls/src/connection/credentials.rs \
+  rust/bssl-tls/src/connection/io.rs \
+  rust/bssl-tls/src/connection/io/stdio.rs \
+  rust/bssl-tls/src/connection/lifecycle.rs \
+  rust/bssl-tls/src/connection/methods.rs \
+  rust/bssl-tls/src/connection/transport.rs \
+  rust/bssl-tls/src/context.rs \
+  rust/bssl-tls/src/context/alpn.rs \
+  rust/bssl-tls/src/context/credentials.rs \
+  rust/bssl-tls/src/context/methods.rs \
+  rust/bssl-tls/src/context/sessions.rs \
+  rust/bssl-tls/src/credentials.rs \
+  rust/bssl-tls/src/credentials/early_callback.rs \
+  rust/bssl-tls/src/credentials/methods.rs \
+  rust/bssl-tls/src/credentials/select_cert.rs \
+  rust/bssl-tls/src/credentials/tests.rs \
+  rust/bssl-tls/src/errors.rs \
+  rust/bssl-tls/src/ffi.rs \
+  rust/bssl-tls/src/io.rs \
+  rust/bssl-tls/src/io/stdio.rs \
+  rust/bssl-tls/src/io/sync_io.rs \
+  rust/bssl-tls/src/io/unix.rs \
+  rust/bssl-tls/src/lib.rs \
+  rust/bssl-tls/src/macros.rs \
+  rust/bssl-tls/src/methods.rs \
+  rust/bssl-tls/src/sessions.rs \
+  rust/bssl-tls/src/sync_io.rs \
+  rust/bssl-tls/src/tests.rs \
+  rust/bssl-tls/src/tests/alpn.rs \
+  rust/bssl-tls/src/tests/credentials.rs \
+  rust/bssl-tls/src/tests/datagram.rs \
+  rust/bssl-tls/src/tests/handshake.rs \
+  rust/bssl-tls/src/tests/transport.rs
 
 boringssl_rust_bssl_tls_tokio_sources := \
   rust/bssl-tls-tokio/src/hyper.rs \
@@ -3036,6 +3102,33 @@ boringssl_rust_bssl_x509_sources := \
   rust/bssl-x509/src/store.rs \
   rust/bssl-x509/src/tests.rs \
   rust/bssl-x509/src/verify.rs
+
+boringssl_rust_bssl_x509_data := \
+  rust/bssl-x509/src/tests/BoringSSLServerTest-RSA.crt \
+  rust/bssl-x509/src/tests/BoringSSLTestCA-PubKey.pem \
+  rust/bssl-x509/src/tests/BoringSSLTestCA.crt \
+  rust/bssl-x509/src/tests/BoringSSLTestCA.key \
+  rust/bssl-x509/src/tests/consolidated.pem \
+  rust/bssl-x509/src/tests/truncated-one.pem \
+  rust/bssl-x509/src/tests/truncated.pem
+
+boringssl_rust_test_data := \
+  rust/test-data/BoringSSLCATest.crt \
+  rust/test-data/BoringSSLCATest.key \
+  rust/test-data/BoringSSLServerTest-ECDSA-P256-Cert.der \
+  rust/test-data/BoringSSLServerTest-ECDSA-P256.crt \
+  rust/test-data/BoringSSLServerTest-ECDSA-P256.der \
+  rust/test-data/BoringSSLServerTest-ECDSA-P256.key \
+  rust/test-data/BoringSSLServerTest-ECDSA-P384.crt \
+  rust/test-data/BoringSSLServerTest-ECDSA-P384.key \
+  rust/test-data/BoringSSLServerTest-Ed25519.crt \
+  rust/test-data/BoringSSLServerTest-Ed25519.key \
+  rust/test-data/BoringSSLServerTest-RSA-Cert.der \
+  rust/test-data/BoringSSLServerTest-RSA-PSS-SHA256.crt \
+  rust/test-data/BoringSSLServerTest-RSA.crt \
+  rust/test-data/BoringSSLServerTest-RSA.key \
+  rust/test-data/caconfig \
+  rust/test-data/svcconfig
 
 boringssl_ssl_sources := \
   ssl/bio_ssl.cc \
