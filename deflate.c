@@ -556,9 +556,16 @@ int32_t Z_EXPORT PREFIX(deflateResetKeep)(PREFIX3(stream) *strm) {
         strm->adler = ADLER32_INITIAL_VALUE;
     s->last_flush = -2;
 
+    s->block_open = 0;
     s->gzhead = NULL; /* reset the gzip header */
 
     zng_tr_init(s);
+
+    /* Keep the window and the hash, but drop what was left unfinished */
+    s->block_start = (int)s->strstart;
+    s->lookahead = 0;
+    s->prev_length = 0;
+    s->match_available = 0;
 
     DEFLATE_RESET_KEEP_HOOK(strm);  /* hook for IBM Z DFLTCC */
 
@@ -667,10 +674,12 @@ int32_t Z_EXPORT PREFIX(deflateParams)(PREFIX3(stream) *strm, int32_t level, int
     int was_hashless = HASHLESS(s->level, s->strategy);
 
     /* Stale if the hash usage flipped (to/from huffman/rle/stored), the hash
-     * function changed at MIN_ROLL_LEVEL, or quick at level 1 left prev unmaintained. */
+     * function changed at MIN_ROLL_LEVEL, quick at level 1 left prev unmaintained,
+     * or a faster strategy left skipped prev slots before switching to deflate_slow. */
     int stale_chain = (hashless != was_hashless) ||
                       (level >= MIN_ROLL_LEVEL) != (s->level >= MIN_ROLL_LEVEL) ||
-                      (HAVE_QUICK_STRATEGY && s->level == 1 && level != 1);
+                      (HAVE_QUICK_STRATEGY && s->level == 1 && level != 1) ||
+                      (func != deflate_slow && configuration_table[level].func == deflate_slow);
 
     /* Rebuild the hash chains when fill_window is called. */
     if (stale_chain && !hashless) {

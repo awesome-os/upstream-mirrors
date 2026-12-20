@@ -227,7 +227,7 @@ static gzFile gz_open(const void *path, int fd, const char *mode) {
     if (fd == -2) {
         len = wcstombs(NULL, (const wchar_t *)path, 0);
         if (len == (size_t)-1)
-            len = 0;
+            len = 0;            /* not representable in the current locale */
     } else
 #endif
         len = strlen((const char *)path);
@@ -237,13 +237,10 @@ static gzFile gz_open(const void *path, int fd, const char *mode) {
         return NULL;
     }
 #ifdef WIDECHAR
-    if (fd == -2)
-        if (len) {
-            wcstombs(state->path, (const wchar_t *)path, len + 1);
-        } else {
+    if (fd == -2) {
+        if (len == 0 || wcstombs(state->path, (const wchar_t *)path, len + 1) != len)
             *(state->path) = 0;
-        }
-    else
+    } else
 #endif
         (void)snprintf(state->path, len + 1, "%s", (const char *)path);
 
@@ -405,7 +402,7 @@ z_int32_t Z_EXPORT PREFIX(gzrewind)(gzFile file) {
 /* -- see zlib.h -- */
 z_off64_t Z_EXPORT PREFIX4(gzseek)(gzFile file, z_off64_t offset, int whence) {
     unsigned n;
-    z_off64_t ret;
+    z_off64_t ret, pos;
     gz_state *state;
 
     /* get internal structure and check integrity */
@@ -423,17 +420,21 @@ z_off64_t Z_EXPORT PREFIX4(gzseek)(gzFile file, z_off64_t offset, int whence) {
     if (whence != SEEK_SET && whence != SEEK_CUR)
         return -1;
 
-    /* normalize offset to a SEEK_CUR specification */
-    if (whence == SEEK_SET)
-        offset -= state->x.pos;
-    else {
-        offset += state->past ? 0 : state->skip;
-        state->skip = 0;
-    }
+    /* compute the absolute position */
+    pos = whence == SEEK_SET ? 0 : state->x.pos + (state->past ? 0 : state->skip);
+    if (pos > 0 && offset > GZ_OFF_MAX - pos)
+        return -1;                          /* would overflow z_off64_t */
+    if (offset < -pos)
+        return -1;                          /* before start of file */
+    pos += offset;
+
+    /* the displacement from a negative position must fit in z_off64_t */
+    if (state->x.pos < 0 && pos > GZ_OFF_MAX + state->x.pos)
+        return -1;
 
     /* if within raw area while reading, just go there */
-    if (state->mode == GZ_READ && state->how == COPY && state->x.pos + offset >= 0) {
-        ret = LSEEK(state->fd, offset - (z_off64_t)state->x.have, SEEK_CUR);
+    if (state->mode == GZ_READ && state->how == COPY) {
+        ret = LSEEK(state->fd, pos - state->x.pos - (z_off64_t)state->x.have, SEEK_CUR);
         if (ret == -1)
             return -1;
         state->x.have = 0;
@@ -442,20 +443,18 @@ z_off64_t Z_EXPORT PREFIX4(gzseek)(gzFile file, z_off64_t offset, int whence) {
         state->skip = 0;
         PREFIX(gz_error)(state, Z_OK, NULL);
         state->strm.avail_in = 0;
-        state->x.pos += offset;
-        return state->x.pos;
+        state->x.pos = pos;
+        return pos;
     }
 
-    /* calculate skip amount, rewinding if needed for back seek when reading */
-    if (offset < 0) {
+    /* rewind if needed for back seek when reading */
+    if (pos < state->x.pos) {
         if (state->mode != GZ_READ)         /* writing -- can't go backwards */
             return -1;
-        offset += state->x.pos;
-        if (offset < 0)                     /* before start of file! */
-            return -1;
-        if (PREFIX(gzrewind)(file) == -1)   /* rewind, then skip to offset */
+        if (PREFIX(gzrewind)(file) == -1)   /* rewind, then skip to pos */
             return -1;
     }
+    offset = pos - state->x.pos;
 
     /* if reading, skip what's in output buffer (one less gzgetc() check) */
     if (state->mode == GZ_READ) {
@@ -468,7 +467,7 @@ z_off64_t Z_EXPORT PREFIX4(gzseek)(gzFile file, z_off64_t offset, int whence) {
 
     /* request skip (if not zero) */
     state->skip = offset;
-    return state->x.pos + offset;
+    return pos;
 }
 
 /* -- see zlib.h -- */

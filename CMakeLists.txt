@@ -103,6 +103,7 @@ if(NOT ZLIB_COMPAT)
         "Install zlib-ng-compat.h, the header aliasing the zlib API onto the native zlib-ng API. WARNING: it is a best effort porting aid, applications using it must link zlib-ng instead of zlib and it does not hide every type difference."
         ON)
 endif()
+option(WITH_PIC "Compile static library with position independent code" OFF)
 option(WITH_OPTIM "Build with optimisation" ON)
 option(WITH_ALL_FALLBACKS "Build all generic fallback functions (Useful for Gbench)" OFF)
 option(WITH_REDUCED_MEM "Reduced memory usage for special cases (reduces performance)" OFF)
@@ -1446,6 +1447,16 @@ if (ZLIB_ALIASES)
     endif()
 endif()
 
+if (WITH_PIC)
+    # Only the real static archive needs the property. The shared library is always
+    # position independent, and zlib-ng-static may be an alias, which cannot carry it.
+    if (NOT DEFINED BUILD_SHARED_LIBS)
+        set_target_properties(zlib-ng-static PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    elseif (NOT BUILD_SHARED_LIBS)
+        set_target_properties(zlib-ng PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    endif()
+endif()
+
 foreach(ZLIB_INSTALL_LIBRARY ${ZLIB_INSTALL_LIBRARIES})
     if(NOT ZLIB_COMPAT)
         target_compile_definitions(${ZLIB_INSTALL_LIBRARY} PUBLIC ZLIBNG_NATIVE_API)
@@ -1505,6 +1516,19 @@ if(NOT DEFINED BUILD_SHARED_LIBS OR BUILD_SHARED_LIBS)
         set_target_properties(zlib-ng PROPERTIES VERSION ${ZLIB_FULL_VERSION})
     endif()
 
+    # fil-c adds pizlonated_ prefix to all exported symbols
+    check_c_source_compiles("
+        #ifndef __PIZLONATOR_WAS_HERE__
+        #error Not Fil-C
+        #endif
+        int main(void) { return 0; }
+    " COMPILER_IS_FILC)
+
+    if(COMPILER_IS_FILC)
+        set(ZLIB_OLD_PREFIX "${ZLIB_SYMBOL_PREFIX}")
+        set(ZLIB_SYMBOL_PREFIX "pizlonated_${ZLIB_OLD_PREFIX}")
+    endif()
+
     if(UNIX)
         if(HAVE_NO_INTERPOSITION)
             set_target_properties(zlib-ng PROPERTIES COMPILE_FLAGS "-fno-semantic-interposition")
@@ -1542,6 +1566,11 @@ if(NOT DEFINED BUILD_SHARED_LIBS OR BUILD_SHARED_LIBS)
         else()
             set_target_properties(zlib-ng PROPERTIES SUFFIX "2.dll")
         endif()
+    endif()
+
+    # Restore original symbol prefix
+    if(COMPILER_IS_FILC)
+        set(ZLIB_SYMBOL_PREFIX "${ZLIB_OLD_PREFIX}")
     endif()
 endif()
 
@@ -1681,6 +1710,7 @@ if(NOT ZLIB_COMPAT)
         "Install zlib-ng-compat.h, WARNING: best effort zlib API alias header for porting, applications must link zlib-ng")
 endif()
 add_feature_info(BUILD_TESTING BUILD_TESTING "Build test binaries")
+add_feature_info(WITH_PIC WITH_PIC "Compile static library with position independent code")
 add_feature_info(WITH_SANITIZER WITH_SANITIZER "Enable sanitizer testing support")
 add_feature_info(WITH_GTEST WITH_GTEST "Build tests using Gtest framework")
 add_feature_info(WITH_FUZZERS WITH_FUZZERS "Build test/fuzz")
