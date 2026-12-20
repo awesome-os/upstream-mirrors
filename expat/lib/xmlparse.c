@@ -619,6 +619,8 @@ static XML_Parser parserCreate(const XML_Char *encodingName,
 static void parserInit(XML_Parser parser, const XML_Char *encodingName,
                        bool isReset);
 
+static void parserFree(XML_Parser parser, bool unregisterFromParent);
+
 static void *internalGetBuffer64(XML_Parser parser, size_t len);
 
 #if XML_GE == 1
@@ -722,6 +724,14 @@ const
 #if defined(XML_TESTING)
 unsigned int g_bytesScanned = 0; // used for testing only
 #endif
+
+typedef struct parser_plus_links ParserPlusLinks;
+
+struct parser_plus_links {
+  XML_Parser parser;
+  struct parser_plus_links *prev;
+  struct parser_plus_links *next;
+};
 
 struct XML_ParserStruct {
   /* The first member must be m_userData so that the XML_GetUserData
@@ -829,7 +839,8 @@ struct XML_ParserStruct {
   size_t m_groupSize;
   XML_Char m_namespaceSeparator;
   XML_Parser m_parentParser;
-  size_t m_subParserCount;
+  ParserPlusLinks *m_registrationWithParent;
+  ParserPlusLinks *m_subParsers;
   XML_ParsingStatus m_parsingStatus;
 #ifdef XML_DTD
   XML_Bool m_isParamEntity;
@@ -1314,6 +1325,54 @@ startParsing(XML_Parser parser) {
   return XML_TRUE;
 }
 
+static bool
+registerSubParserTo(XML_Parser parentParser, XML_Parser subParser) {
+  assert(parentParser != NULL);
+  assert(subParser != NULL);
+  assert(subParser->m_parentParser == parentParser);
+  assert(subParser->m_registrationWithParent == NULL);
+
+  // Insert a new single-linked list element at the front
+  ParserPlusLinks *const parserPlusLinks
+      = MALLOC(parentParser, sizeof(ParserPlusLinks));
+  if (! parserPlusLinks)
+    return false;
+  parserPlusLinks->parser = subParser;
+  parserPlusLinks->prev = NULL;                       // i.e. new HEAD
+  parserPlusLinks->next = parentParser->m_subParsers; // NULL is okay
+  if (parentParser->m_subParsers)
+    parentParser->m_subParsers->prev = parserPlusLinks;
+  parentParser->m_subParsers = parserPlusLinks;
+
+  // Cache location into the list to turn deletion effort from O(n) into O(1)
+  subParser->m_registrationWithParent = parserPlusLinks;
+
+  return true;
+}
+
+static void
+unregisterSubParserFrom(XML_Parser parentParser, XML_Parser subParser) {
+  assert(parentParser != NULL);
+  assert(subParser != NULL);
+  assert(subParser->m_parentParser == parentParser);
+  assert(parentParser->m_subParsers != NULL);
+  assert(subParser->m_registrationWithParent != NULL);
+
+  ParserPlusLinks *const registration = subParser->m_registrationWithParent;
+
+  if (registration->next)
+    registration->next->prev = registration->prev; // NULL is okay
+
+  if (registration->prev)
+    registration->prev->next = registration->next; // NULL is okay
+  else {
+    parentParser->m_subParsers = registration->next; // NULL is okay
+  }
+
+  FREE(parentParser, subParser->m_registrationWithParent);
+  subParser->m_registrationWithParent = NULL;
+}
+
 XML_Parser XMLCALL
 XML_ParserCreate_MM(const XML_Char *encodingName,
                     const XML_Memory_Handling_Suite *memsuite,
@@ -1384,7 +1443,8 @@ parserCreate(const XML_Char *encodingName,
     return parser;
 
   parser->m_parentParser = parentParser;
-  parser->m_subParserCount = 0;
+  parser->m_registrationWithParent = NULL;
+  parser->m_subParsers = NULL;
 
 #if XML_GE == 1
   // Initialize .m_alloc_tracker
@@ -1472,15 +1532,15 @@ parserCreate(const XML_Char *encodingName,
 
   poolInit(&parser->m_tempPool, parser);
   poolInit(&parser->m_temp2Pool, parser);
+
   parserInit(parser, encodingName, /*isReset=*/false);
+  const bool parserInitFailed
+      = (encodingName && ! parser->m_protocolEncodingName);
 
-  // Register as a subparser with the parent
-  // NOTE: This needs to be done before any clean-up code that is calling
-  //       `XML_ParserFree`.
-  if (parentParser)
-    parentParser->m_subParserCount++;
+  const bool registrationFailed
+      = (parentParser && ! registerSubParserTo(parentParser, parser));
 
-  if (encodingName && ! parser->m_protocolEncodingName) {
+  if (parserInitFailed || registrationFailed) {
     if (dtd) {
       // We need to stop the upcoming call to XML_ParserFree from happily
       // destroying parser->m_dtd because the DTD is shared with the parent
@@ -1489,7 +1549,7 @@ parserCreate(const XML_Char *encodingName,
       // XML_TRUE only later in XML_ExternalEntityParserCreate (or not at all).
       parser->m_dtd = NULL;
     }
-    XML_ParserFree(parser);
+    parserFree(parser, /*unregisterFromParent=*/! registrationFailed);
     return NULL;
   }
 
@@ -1542,7 +1602,11 @@ parserInit(XML_Parser parser, const XML_Char *encodingName, bool isReset) {
   parser->m_parseEndByteIndex = 0;
   parser->m_parseEndPtr = NULL;
   parser->m_partialTokenBytesBefore = 0;
+#if defined(XML_TESTING)
   parser->m_reparseDeferralEnabled = g_reparseDeferralEnabledDefault;
+#else
+  parser->m_reparseDeferralEnabled = XML_TRUE;
+#endif
   parser->m_lastBufferRequestSize = 0;
   parser->m_declElementType = NULL;
   parser->m_declAttributeId = NULL;
@@ -1636,7 +1700,7 @@ XML_ParserReset(XML_Parser parser, const XML_Char *encodingName) {
   TAG *tStk;
 
   if ((parser == NULL) || isCalledFromInsideHandler(parser)
-      || parser->m_subParserCount > 0)
+      || parser->m_subParsers)
     return XML_FALSE;
 
   if (parser->m_parentParser)
@@ -1869,8 +1933,8 @@ XML_ExternalEntityParserCreate(XML_Parser oldParser, const XML_Char *context,
   parser->m_hash_secret_salt_128 = oldhash_secret_salt_128;
   parser->m_hash_secret_salt_set = oldhash_secret_salt_set;
   parser->m_reparseDeferralEnabled = oldReparseDeferralEnabled;
-  // NOTE: `m_parentParser` and `m_subParserCount` are initialized by the call
-  //        to `parserCreate` above.
+  // NOTE: `m_parentParser`, `m_registrationWithParent` and `m_subParsers`
+  //        are initialized by the call to `parserCreate` above.
 #ifdef XML_DTD
   parser->m_paramEntityParsing = oldParamEntityParsing;
   parser->m_prologState.inEntityValue = oldInEntityValue;
@@ -1913,10 +1977,15 @@ destroyBindings(BINDING *bindings, XML_Parser parser) {
 
 void XMLCALL
 XML_ParserFree(XML_Parser parser) {
+  parserFree(parser, /*unregister=*/true);
+}
+
+static void
+parserFree(XML_Parser parser, bool unregisterFromParent) {
   TAG *tagList;
   if (parser == NULL)
     return;
-  if (isCalledFromInsideHandler(parser) || parser->m_subParserCount > 0)
+  if (isCalledFromInsideHandler(parser) || parser->m_subParsers)
     // Prevent a crash at the cost of leaking memory (by not freeing the
     // parser). The public API has no error channel for this case.
     return;
@@ -1995,9 +2064,8 @@ XML_ParserFree(XML_Parser parser) {
   FREE(parser, parser->m_unknownEncodingMem);
 
   // Unregister from the parent
-  if (parser->m_parentParser) {
-    assert(parser->m_parentParser->m_subParserCount > 0);
-    parser->m_parentParser->m_subParserCount--;
+  if (parser->m_parentParser && unregisterFromParent) {
+    unregisterSubParserFrom(parser->m_parentParser, parser);
   }
 
   FREE(parser, parser);
@@ -2361,6 +2429,89 @@ XML_SetHashSalt16Bytes(XML_Parser parser, const uint8_t entropy[16]) {
   return XML_TRUE;
 }
 
+// For a given parser `givenParser`, try to find whether there are any parsers
+// that are "in the same family", share the parent directly or indirectly, share
+// the DTD, and are in the middle of parsing. We're asking this question to be
+// sure that we can start parsing on `givenParser` without risk of breaking the
+// shared DTD.
+// The function leans towards `true` for its return value, meaning that it only
+// returns `false` if it is sure that it saw everything that it needed to see.
+// Even in an out-of-memory situation, `true` is returned.
+static bool
+isAnyParserSharingTheDtdBusy(XML_Parser givenParser) {
+  assert(givenParser != NULL);
+
+  // Is this parser worthy of a closer look?
+  if (givenParser->m_dtd == NULL || givenParser->m_parentParser == NULL
+      || (givenParser->m_registrationWithParent->prev == NULL
+          && givenParser->m_registrationWithParent->next == NULL))
+    return false;
+
+  // Create a queue and initialize it
+  ParserPlusLinks *const initTask
+      = MALLOC(givenParser, sizeof(ParserPlusLinks));
+  if (! initTask)
+    return true;
+  initTask->parser = givenParser->m_parentParser;
+  initTask->prev = NULL;
+  initTask->next = NULL;
+  ParserPlusLinks *queueHead = initTask;
+  ParserPlusLinks *queueTail = initTask;
+
+  // Use the queue to do a breadth-first search (over a tree)
+  bool result = true;
+  while (queueHead) {
+    // Drop item off the queue
+    ParserPlusLinks *const task = queueHead;
+    const XML_Parser currentParser = task->parser;
+    if (queueHead->next)
+      queueHead->next->prev = NULL;
+    queueHead = queueHead->next;
+    if (! queueHead)
+      queueTail = NULL;
+    FREE(givenParser, task);
+
+    // Inspect this parser for being active and sharing a DTD
+    if (currentParser != givenParser
+        && currentParser != givenParser->m_parentParser
+        && (uintptr_t)currentParser->m_dtd == (uintptr_t)givenParser->m_dtd
+        && parserBusy(currentParser)) {
+      // An active parser was found, we can save looking for more
+      goto clean_queue;
+    }
+
+    // Push subparsers onto the queue
+    for (ParserPlusLinks *walker = currentParser->m_subParsers; walker;
+         walker = walker->next) {
+      ParserPlusLinks *const newTask
+          = MALLOC(givenParser, sizeof(ParserPlusLinks));
+      if (! newTask)
+        goto clean_queue;
+      if (! queueHead)
+        queueHead = newTask;
+      newTask->parser = walker->parser;
+      newTask->prev = queueTail;
+      newTask->next = NULL;
+      if (queueTail)
+        queueTail->next = newTask;
+      queueTail = newTask;
+    }
+  }
+
+  // We proceseds the whole queue without finding any active shared-DTD parsers
+  result = false;
+
+clean_queue:
+  // Wind down the queue
+  for (ParserPlusLinks *walker = queueHead; walker;) {
+    ParserPlusLinks *nextBackup = walker->next;
+    FREE(givenParser, walker);
+    walker = nextBackup;
+  }
+
+  return result;
+}
+
 static bool
 isInsideEntity(XML_Parser parser) {
   return parser->m_openInternalEntities || parser->m_openAttributeEntities
@@ -2396,6 +2547,10 @@ XML_Parse64(XML_Parser parser, const char *s, size_t len, XML_Bool isFinal) {
     parser->m_errorCode = XML_ERROR_FINISHED;
     return XML_STATUS_ERROR;
   case XML_INITIALIZED:
+    if (isAnyParserSharingTheDtdBusy(parser)) {
+      parser->m_errorCode = XML_ERROR_NOT_SAFE_TO_START;
+      return XML_STATUS_ERROR;
+    }
     if (parser->m_parentParser == NULL && ! startParsing(parser)) {
       parser->m_errorCode = XML_ERROR_NO_MEMORY;
       return XML_STATUS_ERROR;
@@ -2659,6 +2814,11 @@ XML_ParseBuffer64(XML_Parser parser, size_t len, XML_Bool isFinal) {
     /* Has someone called XML_GetBuffer successfully before? */
     if (! parser->m_bufferPtr) {
       parser->m_errorCode = XML_ERROR_NO_BUFFER;
+      return XML_STATUS_ERROR;
+    }
+
+    if (isAnyParserSharingTheDtdBusy(parser)) {
+      parser->m_errorCode = XML_ERROR_NOT_SAFE_TO_START;
       return XML_STATUS_ERROR;
     }
 
@@ -3259,6 +3419,9 @@ XML_ErrorString(enum XML_Error code) {
   /* Added in 2.6.4. */
   case XML_ERROR_NOT_STARTED:
     return XML_L("parser not started");
+  /* Added in 2.12.0. */
+  case XML_ERROR_NOT_SAFE_TO_START:
+    return XML_L("parser not safe to start");
   }
   return NULL;
 }
@@ -3831,6 +3994,37 @@ externalEntityContentProcessor(XML_Parser parser, const char *start,
   return result;
 }
 
+static enum XML_Status
+callExternalEntityRefHandler(XML_Parser parser, const XML_Char *context,
+                             ENTITY *entity) {
+  assert(parser != NULL);
+  // NOTE: `context` is non-NULL in case of an external entity
+  assert(entity != NULL);
+  assert(parser->m_externalEntityRefHandler != NULL);
+
+  const bool inElDeclBackup = parser->m_dtd->in_eldecl;
+  const size_t scaffLevelBackup = parser->m_dtd->scaffLevel;
+
+  beforeHandler(parser);
+  const int status = parser->m_externalEntityRefHandler(
+      parser->m_externalEntityRefHandlerArg, context, entity->base,
+      entity->systemId, entity->publicId);
+  afterHandler(parser);
+
+  if (context == NULL) { // i.e. the DTD is shared across parsers
+    // Did the subparser break shared DTD state?
+    if (parser->m_dtd->in_eldecl != inElDeclBackup
+        || parser->m_dtd->scaffLevel != scaffLevelBackup) {
+      // Restore previous state
+      parser->m_dtd->in_eldecl = inElDeclBackup;
+      parser->m_dtd->scaffLevel = scaffLevelBackup;
+      return XML_STATUS_ERROR;
+    }
+  }
+
+  return status;
+}
+
 static enum XML_Error
 doContent(XML_Parser parser, int startTagLevel, const ENCODING *enc,
           const char *s, const char *end, const char **nextPtr,
@@ -3982,11 +4176,8 @@ doContent(XML_Parser parser, int startTagLevel, const ENCODING *enc,
         entity->open = false;
         if (! context)
           return XML_ERROR_NO_MEMORY;
-        beforeHandler(parser);
-        const int status = parser->m_externalEntityRefHandler(
-            parser->m_externalEntityRefHandlerArg, context, entity->base,
-            entity->systemId, entity->publicId);
-        afterHandler(parser);
+        const int status
+            = callExternalEntityRefHandler(parser, context, entity);
         if (! status)
           return XML_ERROR_EXTERNAL_ENTITY_HANDLING;
         poolDiscard(&parser->m_tempPool);
@@ -5972,11 +6163,8 @@ doProlog(XML_Parser parser, const ENCODING *enc, const char *s, const char *end,
           if (parser->m_useForeignDTD)
             entity->base = parser->m_curBase;
           dtd->paramEntityRead = false;
-          beforeHandler(parser);
-          const int status = parser->m_externalEntityRefHandler(
-              parser->m_externalEntityRefHandlerArg, NULL, entity->base,
-              entity->systemId, entity->publicId);
-          afterHandler(parser);
+          const int status
+              = callExternalEntityRefHandler(parser, /*context=*/NULL, entity);
           if (! status)
             return XML_ERROR_EXTERNAL_ENTITY_HANDLING;
           if (dtd->paramEntityRead) {
@@ -6022,11 +6210,8 @@ doProlog(XML_Parser parser, const ENCODING *enc, const char *s, const char *end,
             return XML_ERROR_NO_MEMORY;
           entity->base = parser->m_curBase;
           dtd->paramEntityRead = false;
-          beforeHandler(parser);
-          const int status = parser->m_externalEntityRefHandler(
-              parser->m_externalEntityRefHandlerArg, NULL, entity->base,
-              entity->systemId, entity->publicId);
-          afterHandler(parser);
+          const int status
+              = callExternalEntityRefHandler(parser, /*context=*/NULL, entity);
           if (! status)
             return XML_ERROR_EXTERNAL_ENTITY_HANDLING;
           if (dtd->paramEntityRead) {
@@ -6576,13 +6761,16 @@ doProlog(XML_Parser parser, const ENCODING *enc, const char *s, const char *end,
       if (parser->m_groupConnector[parser->m_prologState.level] == ASCII_COMMA)
         return XML_ERROR_SYNTAX;
       if (dtd->in_eldecl
-          && ! parser->m_groupConnector[parser->m_prologState.level]
-          && (dtd->scaffold[dtd->scaffIndex[dtd->scaffLevel - 1]].type
-              != XML_CTYPE_MIXED)) {
-        dtd->scaffold[dtd->scaffIndex[dtd->scaffLevel - 1]].type
-            = XML_CTYPE_CHOICE;
-        if (parser->m_elementDeclHandler)
-          handleDefault = XML_FALSE;
+          && ! parser->m_groupConnector[parser->m_prologState.level]) {
+        if (dtd->scaffLevel == 0)
+          return XML_ERROR_SYNTAX;
+        if (dtd->scaffold[dtd->scaffIndex[dtd->scaffLevel - 1]].type
+            != XML_CTYPE_MIXED) {
+          dtd->scaffold[dtd->scaffIndex[dtd->scaffLevel - 1]].type
+              = XML_CTYPE_CHOICE;
+          if (parser->m_elementDeclHandler)
+            handleDefault = XML_FALSE;
+        }
       }
       parser->m_groupConnector[parser->m_prologState.level] = ASCII_PIPE;
       break;
@@ -6660,11 +6848,8 @@ doProlog(XML_Parser parser, const ENCODING *enc, const char *s, const char *end,
           dtd->paramEntityRead = false;
           entity->open = true;
           entityTrackingOnOpen(parser, entity, __LINE__);
-          beforeHandler(parser);
-          const int status = parser->m_externalEntityRefHandler(
-              parser->m_externalEntityRefHandlerArg, NULL, entity->base,
-              entity->systemId, entity->publicId);
-          afterHandler(parser);
+          const int status
+              = callExternalEntityRefHandler(parser, /*context=*/NULL, entity);
           if (! status) {
             entityTrackingOnClose(parser, entity, __LINE__);
             entity->open = false;
@@ -6695,15 +6880,18 @@ doProlog(XML_Parser parser, const ENCODING *enc, const char *s, const char *end,
       /* Element declaration stuff */
 
     case XML_ROLE_ELEMENT_NAME:
+      // NOTE: `<!ELEMENT ...>` does not nest
+      if (dtd->in_eldecl)
+        return XML_ERROR_SYNTAX;
       if (parser->m_elementDeclHandler) {
         parser->m_declElementType = getElementType(parser, enc, s, next);
         if (! parser->m_declElementType)
           return XML_ERROR_NO_MEMORY;
-        dtd->scaffLevel = 0;
-        dtd->scaffCount = 0;
-        dtd->in_eldecl = true;
         handleDefault = XML_FALSE;
       }
+      dtd->scaffLevel = 0;
+      dtd->scaffCount = 0;
+      dtd->in_eldecl = true;
       break;
 
     case XML_ROLE_CONTENT_ANY:
@@ -6736,6 +6924,8 @@ doProlog(XML_Parser parser, const ENCODING *enc, const char *s, const char *end,
 
     case XML_ROLE_CONTENT_PCDATA:
       if (dtd->in_eldecl) {
+        if (dtd->scaffLevel == 0)
+          return XML_ERROR_SYNTAX;
         dtd->scaffold[dtd->scaffIndex[dtd->scaffLevel - 1]].type
             = XML_CTYPE_MIXED;
         if (parser->m_elementDeclHandler)
@@ -6799,10 +6989,12 @@ doProlog(XML_Parser parser, const ENCODING *enc, const char *s, const char *end,
       if (dtd->in_eldecl) {
         if (parser->m_elementDeclHandler)
           handleDefault = XML_FALSE;
+        if (dtd->scaffLevel == 0)
+          return XML_ERROR_SYNTAX;
         dtd->scaffLevel--;
         dtd->scaffold[dtd->scaffIndex[dtd->scaffLevel]].quant = quant;
         if (dtd->scaffLevel == 0) {
-          if (! handleDefault) {
+          if (! handleDefault && dtd->scaffCount > 0) {
             XML_Content *model = build_model(parser);
             if (! model)
               return XML_ERROR_NO_MEMORY;
@@ -6905,8 +7097,8 @@ epilogProcessor(XML_Parser parser, const char *s, const char *end,
         if (parser->m_parsingStatus.parsing == XML_FINISHED)
           return XML_ERROR_ABORTED;
       }
-      *nextPtr = next;
-      return XML_ERROR_NONE;
+      s = next;
+      continue;
     case XML_TOK_NONE:
       *nextPtr = s;
       return XML_ERROR_NONE;
@@ -7914,11 +8106,8 @@ storeEntityValue(XML_Parser parser, const ENCODING *enc,
             dtd->paramEntityRead = false;
             entity->open = true;
             entityTrackingOnOpen(parser, entity, __LINE__);
-            beforeHandler(parser);
-            const int status = parser->m_externalEntityRefHandler(
-                parser->m_externalEntityRefHandlerArg, NULL, entity->base,
-                entity->systemId, entity->publicId);
-            afterHandler(parser);
+            const int status = callExternalEntityRefHandler(
+                parser, /*context=*/NULL, entity);
             if (! status) {
               entityTrackingOnClose(parser, entity, __LINE__);
               entity->open = false;
@@ -9482,15 +9671,10 @@ nextScaffoldPart(XML_Parser parser) {
       if (dtd->scaffSize > SIZE_MAX / 2u) {
         return -1;
       }
-      /* Detect and prevent integer overflow.
-       * The preprocessor guard addresses the "always false" warning
-       * from -Wtype-limits on platforms where
-       * sizeof(unsigned int) < sizeof(size_t), e.g. on x86_64. */
-#if UINT_MAX >= SIZE_MAX
+      /* Detect and prevent integer overflow. */
       if (dtd->scaffSize > SIZE_MAX / 2u / sizeof(CONTENT_SCAFFOLD)) {
         return -1;
       }
-#endif
 
       temp = REALLOC(parser, dtd->scaffold,
                      dtd->scaffSize * 2 * sizeof(CONTENT_SCAFFOLD));
@@ -9535,18 +9719,15 @@ build_model(XML_Parser parser) {
   XML_Content *ret;
   XML_Char *str; /* the current string writing location */
 
-  /* Detect and prevent integer overflow.
-   * The preprocessor guard addresses the "always false" warning
-   * from -Wtype-limits on platforms where
-   * sizeof(unsigned int) < sizeof(size_t), e.g. on x86_64. */
-#if UINT_MAX >= SIZE_MAX
+  assert(dtd->scaffCount > 0);
+
+  /* Detect and prevent integer overflow. */
   if (dtd->scaffCount > SIZE_MAX / sizeof(XML_Content)) {
     return NULL;
   }
   if (dtd->contentStringLen > SIZE_MAX / sizeof(XML_Char)) {
     return NULL;
   }
-#endif
   if (dtd->scaffCount * sizeof(XML_Content)
       > SIZE_MAX - dtd->contentStringLen * sizeof(XML_Char)) {
     return NULL;
