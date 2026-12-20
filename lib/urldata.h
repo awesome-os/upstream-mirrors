@@ -137,28 +137,8 @@ typedef CURLcode (Curl_recv)(struct Curl_easy *data,   /* transfer */
 #include "curl_sspi.h"
 #endif
 
-#ifndef CURL_DISABLE_DIGEST_AUTH
-/* Struct used for Digest challenge-response authentication */
-struct digestdata {
-  struct Curl_creds *creds;
-  struct Curl_peer *origin;
-#ifdef USE_WINDOWS_SSPI
-  BYTE *input_token;
-  size_t input_token_len;
-  CtxtHandle *http_context;
-#else
-  char *nonce;
-  char *cnonce;
-  char *realm;
-  char *opaque;
-  char *qop;
-  char *algorithm;
-  int nc; /* nonce count */
-  uint8_t algo;
-  BIT(stale); /* set true for re-negotiation */
-  BIT(userhash);
-#endif
-};
+#if !defined(CURL_DISABLE_HTTP) && !defined(CURL_DISABLE_DIGEST_AUTH)
+struct digestdata;
 #endif
 
 #define CURL_NEGO_AUTH_NONE   0U
@@ -380,7 +360,6 @@ struct PureInfo {
                       time was unretrievable. */
   curl_off_t request_size; /* the amount of bytes sent in the request(s) */
   curl_off_t numconnects; /* how many new connections libcurl created */
-  char *contenttype; /* the content type of the object */
   char *wouldredirect; /* URL this would have been redirected to if asked to */
   char *effective_url; /* when needed */
   curl_off_t retry_after; /* info from Retry-After: header */
@@ -518,13 +497,19 @@ struct UrlState {
   /* storage for the previous bag^H^H^HSIGPIPE signal handler :-) */
   void (*prev_signal)(int sig);
 #endif
-#ifndef CURL_DISABLE_DIGEST_AUTH
+#if !defined(CURL_DISABLE_HTTP) && !defined(CURL_DISABLE_DIGEST_AUTH)
+#ifndef CURL_DISABLE_PROXY
   char *envproxy; /* last proxy string used for proxy-related state */
-  struct digestdata digest;      /* state data for host Digest auth */
-  struct digestdata proxydigest; /* state data for proxy Digest auth */
+  struct digestdata *proxydigest; /* state data for proxy Digest auth */
+#endif
+  struct digestdata *digest;      /* state data for host Digest auth */
 #endif
   struct auth authhost;  /* auth details for host */
   struct auth authproxy; /* auth details for proxy */
+  struct Curl_peer *authhost_origin; /* origin the authhost methods were
+                                        offered by and picked for */
+  struct Curl_peer *authproxy_peer;  /* proxy the authproxy methods were
+                                        offered by and picked for */
 
 #ifdef USE_CURL_ASYNC
   struct Curl_resolv_async *async;  /* asynchronous name resolver data */
@@ -606,6 +591,7 @@ struct UrlState {
 #endif
   BIT(really_alive); /* transfer is really alive in multi, passed INIT */
   BIT(this_is_a_follow); /* this is a followed Location: request */
+  BIT(creds_from_initial_url); /* URL userinfo carried from the initial URL */
   BIT(errorbuf); /* Set to TRUE if the error buffer is already filled in.
                     This must be set to FALSE every time _easy_perform() is
                     called. */
