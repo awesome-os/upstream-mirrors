@@ -6,6 +6,7 @@ Authors, for copyright and licensing purposes.
 
  * Aaron Elijah Mars
  * Adam Richter
+ * Akash Deshmukh
  * Alexander Smorkalov
  * Andreas Dilger
  * Anthony Hurtado
@@ -19,6 +20,7 @@ Authors, for copyright and licensing purposes.
  * Greg Roelofs
  * Guy Eric Schalnat
  * Halil Oktay
+ * Haoxiang Yan
  * James Yu
  * John Bowler
  * Joshua Inscoe
@@ -48,6 +50,7 @@ Authors, for copyright and licensing purposes.
  * Tom Tanner
  * Vadim Barkov
  * Willem van Schaik
+ * Yashvardhan Thanvi
  * Yuelin Wang (王跃林)
  * Yuki Sekiguchi
  * Zhijie Liang

@@ -379,11 +379,17 @@ set(pngreadend_sources
 set(pngapngseq_sources
     contrib/libtests/pngapngseq.c
 )
+set(pngfilter_sources
+    contrib/libtests/pngfilter.c
+)
 set(pngunknown_sources
     contrib/libtests/pngunknown.c
 )
 set(pngimage_sources
     contrib/libtests/pngimage.c
+)
+set(pnginterlace_sources
+    contrib/libtests/pnginterlace.c
 )
 
 # Now build our targets.
@@ -563,6 +569,15 @@ if(PNG_TESTS AND PNG_SHARED)
 
   png_add_test(NAME pngapngseq
                COMMAND pngapngseq)
+
+  # pngfilter test:
+  # Row filter selection by png_set_filter.
+  add_executable(pngfilter ${pngfilter_sources})
+  target_link_libraries(pngfilter
+                        PRIVATE png_shared)
+
+  png_add_test(NAME pngfilter
+               COMMAND pngfilter)
 
   # pngvalid tests:
   # Internal validation of standard and progressive reading,
@@ -763,6 +778,15 @@ if(PNG_TESTS AND PNG_SHARED)
                COMMAND pngimage
                OPTIONS --exhaustive --list-combos --log
                FILES ${PNGSUITE_PNGS})
+
+  # pnginterlace test:
+  # Interlaced versus non-interlaced reads through the simplified API.
+  add_executable(pnginterlace ${pnginterlace_sources})
+  target_link_libraries(pnginterlace
+                        PRIVATE png_shared)
+
+  png_add_test(NAME pnginterlace
+               COMMAND pnginterlace)
 endif()
 
 # Create a symlink that points to a target file (if symlinking is possible),

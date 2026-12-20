@@ -13,7 +13,8 @@ ACLOCAL_AMFLAGS = -I scripts/autoconf
 
 # test programs - run on make check, make distcheck
 if ENABLE_TESTS
-check_PROGRAMS= pngtest pnggetset pngreadend pngapngseq pngunknown pngstest pngvalid pngimage
+check_PROGRAMS= pngtest pnggetset pngreadend pngapngseq pngfilter pngunknown pngstest pngvalid \
+   pngimage pnginterlace
 if HAVE_CLOCK_GETTIME
 check_PROGRAMS += timepng
 endif
@@ -44,6 +45,9 @@ pngreadend_LDADD = libpng@PNGLIB_MAJOR@@PNGLIB_MINOR@.la
 pngapngseq_SOURCES = contrib/libtests/pngapngseq.c
 pngapngseq_LDADD = libpng@PNGLIB_MAJOR@@PNGLIB_MINOR@.la
 
+pngfilter_SOURCES = contrib/libtests/pngfilter.c
+pngfilter_LDADD = libpng@PNGLIB_MAJOR@@PNGLIB_MINOR@.la
+
 pngvalid_SOURCES = contrib/libtests/pngvalid.c
 pngvalid_LDADD = libpng@PNGLIB_MAJOR@@PNGLIB_MINOR@.la
 
@@ -55,6 +59,9 @@ pngunknown_LDADD = libpng@PNGLIB_MAJOR@@PNGLIB_MINOR@.la
 
 pngimage_SOURCES = contrib/libtests/pngimage.c
 pngimage_LDADD = libpng@PNGLIB_MAJOR@@PNGLIB_MINOR@.la
+
+pnginterlace_SOURCES = contrib/libtests/pnginterlace.c
+pnginterlace_LDADD = libpng@PNGLIB_MAJOR@@PNGLIB_MINOR@.la
 
 timepng_SOURCES = contrib/libtests/timepng.c
 timepng_LDADD = libpng@PNGLIB_MAJOR@@PNGLIB_MINOR@.la
@@ -68,6 +75,7 @@ TESTS =\
    tests/pnggetset\
    tests/pngreadend\
    tests/pngapngseq\
+   tests/pngfilter\
    tests/pngvalid-gamma-16-to-8\
    tests/pngvalid-gamma-alpha-mode\
    tests/pngvalid-gamma-background\
@@ -101,7 +109,8 @@ TESTS =\
    tests/pngunknown-save\
    tests/pngunknown-vpAg\
    tests/pngimage-quick\
-   tests/pngimage-full
+   tests/pngimage-full\
+   tests/pnginterlace
 endif
 
 # man pages
@@ -250,8 +259,10 @@ pngtest.o: pnglibconf.h
 
 contrib/libtests/makepng.o: pnglibconf.h
 contrib/libtests/pngapngseq.o: pnglibconf.h
+contrib/libtests/pngfilter.o: pnglibconf.h
 contrib/libtests/pnggetset.o: pnglibconf.h
 contrib/libtests/pngimage.o: pnglibconf.h
+contrib/libtests/pnginterlace.o: pnglibconf.h
 contrib/libtests/pngreadend.o: pnglibconf.h
 contrib/libtests/pngstest.o: pnglibconf.h
 contrib/libtests/pngunknown.o: pnglibconf.h
