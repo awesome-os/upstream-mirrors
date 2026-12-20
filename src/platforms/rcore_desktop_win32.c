@@ -191,6 +191,8 @@ typedef struct {
     HICON largeIcon;        // Large icon typically used for the taskbar
     HICON smallIcon;        // Small icon typically used for the window's title bar
 
+    HCURSOR cursorHandle;   // System cursor handle
+
     // Software renderer variables
     HDC hdcmem;             // Memory graphic context handler
     HBITMAP hbitmap;        // GDI bitmap handler
@@ -522,6 +524,9 @@ static const unsigned short keyboardKeyFromExtendedScancode[] = {
     [0x36 - EXTENDED_KEY_OFFSET] = KEY_RIGHT_SHIFT,     // Some keyboards set the extended bit on Right Shift
 };
 
+// Key names in UTF-8 for the current keyboard layout
+static char keyNames[75][5];
+
 //----------------------------------------------------------------------------------
 // Module Internal Functions Declaration
 //----------------------------------------------------------------------------------
@@ -588,7 +593,7 @@ static void LoadWin32FunctionPointers(void)
         xinput = LoadLibraryW(xinputDllNames[i]);
         if (xinput != NULL)
         {
-            // Attempt to get undocumented XInputGetStateEx. This allows the win32 backend to read the the center Xbox guide button
+            // Attempt to get undocumented XInputGetStateEx. This allows the win32 backend to read the center Xbox guide button
             pXInputGetState = (XInputGetStateProc)GetProcAddress(xinput, (LPCSTR)100);
             if (pXInputGetState == NULL) pXInputGetState = (XInputGetStateProc)GetProcAddress(xinput, "XInputGetState");
 
@@ -941,6 +946,23 @@ static LPCWSTR GetCursorName(int cursor)
     return name;
 }
 
+// Check if mouse cursor is inside the window client area
+static bool IsCursorInClientArea(void)
+{
+    POINT cursorPosition = { 0 };
+    if (!GetCursorPos(&cursorPosition)) return false;
+    if (WindowFromPoint(cursorPosition) != platform.hwnd) return false;
+
+    RECT area = { 0 };
+    if (!GetClientRect(platform.hwnd, &area)) return false;
+
+    POINT origin = { 0 };
+    if (!ClientToScreen(platform.hwnd, &origin)) return false;
+    OffsetRect(&area, origin.x, origin.y);
+
+    return (PtInRect(&area, cursorPosition) != 0);
+}
+
 // Delete platform.smallIcon and platform.largeIcon
 static void DeletePlatformIconHandles(void)
 {
@@ -1109,6 +1131,9 @@ static void HandleKey(WPARAM wparam, LPARAM lparam, char state);
 static void HandleMouseButton(int button, char state);
 static void HandleRawInput(LPARAM lparam);
 static void DetectGamepads(void);
+static void UpdateWindowsKeyNames(void);
+static int KeySlot(int key);
+static void UpdateKeyName(int key, int scancode);
 static void HandleWindowResize(HWND hwnd, int *width, int *height);
 
 static void UpdateWindowStyle(HWND hwnd, unsigned desiredFlags);
@@ -1775,12 +1800,12 @@ const char *GetClipboardText(void)
 bool SetClipboardImage(Image image)
 {
     bool result = false;
-    
+
     BOOL opened = OpenClipboard(NULL);
     if (opened)
     {
         EmptyClipboard();
-        
+
         Image imCopy = { 0 };
         bool useCopy = false;
         if (image.format != PIXELFORMAT_UNCOMPRESSED_R8G8B8A8)
@@ -1813,16 +1838,16 @@ bool SetClipboardImage(Image image)
             memcpy(data + sizeof(header), useCopy? imCopy.data : image.data, header.biSizeImage);
 
             GlobalUnlock(memory);
-            
+
             HANDLE clipset = SetClipboardData(CF_DIB, memory);
             if (clipset == NULL) GlobalFree(memory);
         }
-        
+
         if (useCopy) UnloadImage(imCopy);
 
         CloseClipboard();
     }
-    
+
     return result;
 }
 
@@ -1830,7 +1855,7 @@ bool SetClipboardImage(Image image)
 Image GetClipboardImage(void)
 {
     Image image = { 0 };
-    
+
 #if !SUPPORT_MODULE_RTEXTURES
     TRACELOG(LOG_WARNING, "Clipboard image requires SUPPORT_MODULE_RTEXTURES to work");
     return image;
@@ -1857,7 +1882,7 @@ Image GetClipboardImage(void)
 // Show mouse cursor
 void ShowCursor(void)
 {
-    SetCursor(LoadCursorW(NULL, (LPCWSTR)IDC_ARROW));
+    if (IsCursorInClientArea()) SetCursor(platform.cursorHandle);
     CORE.Input.Mouse.cursorHidden = false;
 }
 
@@ -1866,7 +1891,7 @@ void HideCursor(void)
 {
     // NOTE: Using SetCursor() instead of ShowCursor() because
     // it makes it easy to only hide the cursor while it's inside the client area
-    SetCursor(NULL);
+    if (IsCursorInClientArea()) SetCursor(NULL);
     CORE.Input.Mouse.cursorHidden = true;
 }
 
@@ -2057,15 +2082,22 @@ void SetMouseCursor(int cursor)
     HCURSOR hcursor = LoadCursorW(NULL, cursorName);
     if (!hcursor) TRACELOG(LOG_ERROR, "WIN32: Failed to load requested cursor [ERROR: %lu]", GetLastError());
 
-    SetCursor(hcursor);
-    CORE.Input.Mouse.cursorHidden = false;
+    if (IsCursorInClientArea() && !CORE.Input.Mouse.cursorHidden) SetCursor(hcursor);
+    CORE.Input.Mouse.cursor = cursor;
+    platform.cursorHandle = hcursor;
 }
 
 // Get physical key name
 const char *GetKeyName(int key)
 {
-    TRACELOG(LOG_WARNING, "GetKeyName not implemented");
-    return NULL;
+    bool printable = (key == KEY_KP_EQUAL) ||
+                     ((key >= KEY_KP_0) && (key <= KEY_KP_ADD)) ||
+                     ((key >= KEY_APOSTROPHE) && (key <= KEY_GRAVE));
+
+    if (!printable) return NULL;
+    if (keyNames[KeySlot(key)][0] == 0) return NULL;
+
+    return keyNames[KeySlot(key)];
 }
 
 // Register all input events
@@ -2297,7 +2329,7 @@ HGLRC InitOpenGL(HWND hwnd, HDC hdc)
     BOOL result = wglMakeCurrent(dummyHDC, tempContext);
     if (!result)
     {
-        TRACELOG(LOG_ERROR, "GL: Context failed to be set as current, error code: %lu", GetLastError()); 
+        TRACELOG(LOG_ERROR, "GL: Context failed to be set as current, error code: %lu", GetLastError());
         return NULL;
     }
 
@@ -2450,6 +2482,8 @@ int InitPlatform(void)
     CORE.Window.screenMax.width = 9999;
     CORE.Window.screenMax.height = 9999;
 
+    platform.cursorHandle = LoadCursorW(NULL, (LPCWSTR)IDC_ARROW);
+
     LoadWin32FunctionPointers();
 
     SetProcessDpiAwareCompat();
@@ -2463,7 +2497,7 @@ int InitPlatform(void)
         .lpfnWndProc = WndProc,                         // Custom procedure assigned
         .cbWndExtra = sizeof(LONG_PTR),                 // extra space for the Tuple object ptr
         .hInstance = hInstance,
-        .hCursor = LoadCursorW(NULL, (LPCWSTR)IDC_ARROW), // TODO: Check if this is really required, since WM_SETCURSOR event is processed
+        .hCursor = platform.cursorHandle,
         .lpszClassName = CLASS_NAME                     // Class name: L"raylibWindow"
     };
 
@@ -2616,6 +2650,7 @@ int InitPlatform(void)
     platform.deviceNotify = RegisterDeviceNotificationW(platform.hwnd, (DEV_BROADCAST_HDR *)&dbi, DEVICE_NOTIFY_WINDOW_HANDLE);
 
     DetectGamepads();
+    UpdateWindowsKeyNames();
 
     // Initialize timing system
     //----------------------------------------------------------------------------
@@ -3006,8 +3041,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpara
             // Called when mouse moves, enters/leaves window...
             if (LOWORD(lparam) == HTCLIENT)
             {
-                SetCursor(CORE.Input.Mouse.cursorHidden? NULL : LoadCursorW(NULL, (LPCWSTR)IDC_ARROW));
-                return 0;
+                SetCursor(CORE.Input.Mouse.cursorHidden? NULL : platform.cursorHandle);
+                return TRUE;
             }
 
             result = DefWindowProcW(hwnd, msg, wparam, lparam);
@@ -3101,6 +3136,11 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpara
             DEV_BROADCAST_HDR *dbh = (DEV_BROADCAST_HDR *)lparam;
             if ((dbh != NULL) && (dbh->dbch_devicetype == DBT_DEVTYP_DEVICEINTERFACE) && (wparam == DBT_DEVICEARRIVAL)) DetectGamepads();
             result = DefWindowProcW(hwnd, msg, wparam, lparam);
+        } break;
+        // Update keyboard layout
+        case WM_INPUTLANGCHANGE:
+        {
+            UpdateWindowsKeyNames();
         } break;
 
         default: result = DefWindowProcW(hwnd, msg, wparam, lparam); // Message passed directly for execution (default behaviour)
@@ -3274,6 +3314,66 @@ static void DetectGamepads(void)
             }
         }
     }
+}
+
+// Update key name for a single printable key
+static void UpdateKeyName(int key, int scancode)
+{
+    if (key == 0) return;
+
+    bool printable = (key == KEY_KP_EQUAL) ||
+                     ((key >= KEY_KP_0) && (key <= KEY_KP_ADD)) ||
+                     ((key >= KEY_APOSTROPHE) && (key <= KEY_GRAVE));
+    if (!printable) return;
+
+    BYTE state[256] = { 0 };
+    WCHAR chars[16] = { 0 };
+
+    UINT vk = 0;
+    if ((key >= KEY_KP_0) && (key <= KEY_KP_9)) vk = VK_NUMPAD0 + (key - KEY_KP_0);
+    else if (key == KEY_KP_DECIMAL) vk = VK_DECIMAL;
+    else if (key == KEY_KP_DIVIDE) vk = VK_DIVIDE;
+    else if (key == KEY_KP_MULTIPLY) vk = VK_MULTIPLY;
+    else if (key == KEY_KP_SUBTRACT) vk = VK_SUBTRACT;
+    else if (key == KEY_KP_ADD) vk = VK_ADD;
+    else vk = MapVirtualKeyW((UINT)(scancode & 0xFF), MAPVK_VSC_TO_VK);
+    if (vk == 0) return;
+
+    int length = ToUnicode(vk, (UINT)(scancode & 0xFF), state, chars, 16, 0);
+
+    if (length == -1)
+    {
+        length = ToUnicode(vk, (UINT)(scancode & 0xFF), state, chars, 16, 0);
+    }
+    if (length < 1) return;
+
+    WideCharToMultiByte(CP_UTF8, 0, chars, 1, keyNames[KeySlot(key)], (int)sizeof(keyNames[0]), NULL, NULL);
+}
+
+// Update key names for the current keyboard layout
+static void UpdateWindowsKeyNames(void)
+{
+    memset(keyNames, 0, sizeof(keyNames));
+
+    for (int i = 0; i < (int)(sizeof(keyboardKeyFromScancode)/sizeof(keyboardKeyFromScancode[0])); i++)
+    {
+        UpdateKeyName(keyboardKeyFromScancode[i], i);
+    }
+
+    for (int i = 0; i < (int)(sizeof(keyboardKeyFromExtendedScancode)/sizeof(keyboardKeyFromExtendedScancode[0])); i++)
+    {
+        UpdateKeyName(keyboardKeyFromExtendedScancode[i], 0x100 | (i + EXTENDED_KEY_OFFSET));
+    }
+}
+
+// Get key name slot for printable keys
+// NOTE: Key must be checked against printable ranges before calling
+static int KeySlot(int key)
+{
+    if (key <= KEY_GRAVE) return key - KEY_APOSTROPHE;  // 39-96   -> 0-57
+    if (key <= KEY_KP_ADD) return 58 + key - KEY_KP_0;  // 320-334 -> 58-72
+
+    return 73; // KEY_KP_EQUAL
 }
 
 // Handle window resizing event

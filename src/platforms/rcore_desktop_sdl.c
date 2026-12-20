@@ -330,7 +330,7 @@ Uint8 SDL_EventState(Uint32 type, int state)
     {
         case SDL_DISABLE: SDL_SetEventEnabled(type, false); break;
         case SDL_ENABLE: SDL_SetEventEnabled(type, true); break;
-        default: TRACELOG(LOG_WARNING, "SDL: Event state of unknow type");
+        default: TRACELOG(LOG_WARNING, "SDL: Event state of unknown type");
     }
 
     return stateBefore;
@@ -1203,9 +1203,9 @@ const char *GetClipboardText(void)
 bool SetClipboardImage(Image image)
 {
     bool result = false;
-    
+
     // TODO: bool SDL_SetClipboardData(SDL_ClipboardDataCallback callback, SDL_ClipboardCleanupCallback cleanup, void *userdata, const char *const *mime_types, size_t num_mime_types);
-    
+
     return result;
 }
 
@@ -1237,7 +1237,7 @@ Image GetClipboardImage(void)
         "image/jpg",
         "image/tiff",
     };
-    
+
     const char *imageExtensions[] = {
         ".bmp",
         ".png",
