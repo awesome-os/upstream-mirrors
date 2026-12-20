@@ -1,0 +1,7 @@
+{
+  "schemaVersion": 1,
+  "repo": "awesome-os/upstream-mirrors",
+  "triplet": "0.0.0-tbbb56960.90d057f8.8be556e0.0",
+  "legacyTag": "v11-max-5os-latest",
+  "commit": "930706bdde5dd030a923d3bd6c79cdba570e3282"
+}
