@@ -165,6 +165,9 @@
 #pragma GCC diagnostic ignored "-Wtype-limits"
 #pragma GCC diagnostic ignored "-Wunused-template"
 #pragma GCC diagnostic ignored "-Wc++11-compat" // only gcc raises it
+#if defined(__GNUC__) && !defined(__clang__) && __GNUC__ < 7
+#pragma GCC diagnostic ignored "-Wstrict-aliasing" // False positives on byte-array to struct casts; https://github.com/harfbuzz/harfbuzz/pull/6780
+#endif
 #endif
 
 #endif
@@ -235,7 +238,8 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN 1
 #endif
-#else
+#elif !defined(__clang__) && \
+      ((defined(_MSC_VER) && _MSC_VER >= 1500) || (__GNUC__ < 4))
 #include <intrin.h>
 #endif
 #endif

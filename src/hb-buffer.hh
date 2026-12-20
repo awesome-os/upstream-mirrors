@@ -490,6 +490,20 @@ struct hb_buffer_t
     }
   }
 
+  /* Repeatedly marking overlapping ranges can take quadratic time.
+   * Charge the full walk before touching either buffer. */
+  bool _charge_glyph_flags (unsigned count)
+  {
+    if (unlikely (!successful)) return false;
+    max_ops -= count;
+    if (unlikely (max_ops < 0))
+    {
+      successful = false;
+      return false;
+    }
+    return true;
+  }
+
   HB_ALWAYS_INLINE
   void _set_glyph_flags (hb_mask_t mask,
 			 unsigned start = 0,
@@ -497,13 +511,20 @@ struct hb_buffer_t
 			 bool interior = false,
 			 bool from_out_buffer = false)
   {
-    if (unlikely (end != (unsigned) -1 && end - start > 255))
-      return;
-
     end = hb_min (end, len);
 
-    if (interior && !from_out_buffer && end - start < 2)
-      return;
+    unsigned count;
+    if (from_out_buffer && have_output)
+      /* After expansion, an output index can exceed the input end. */
+      count = (out_len - start) + (end - idx);
+    else
+    {
+      if (end <= start) return;
+      count = end - start;
+    }
+
+    if (interior && count < 2) return;
+    if (unlikely (!_charge_glyph_flags (count))) return;
 
     _set_glyph_flags_impl (mask, start, end, interior, from_out_buffer);
   }
@@ -549,6 +570,7 @@ struct hb_buffer_t
     assert (start <= end && end <= out_len);
     if (end - start < 2)
       return;
+    if (unlikely (!_charge_glyph_flags (end - start))) return;
     unsigned cluster = _infos_find_min_cluster (out_info, start, end);
     _infos_set_glyph_flags (out_info, start, end, cluster,
                            HB_GLYPH_FLAG_UNSAFE_TO_BREAK | HB_GLYPH_FLAG_UNSAFE_TO_CONCAT);
@@ -625,6 +647,13 @@ struct hb_buffer_t
 
   void clear_context (unsigned int side) { context_len[side] = 0; }
 
+  /* Both sides are stored nearest first. */
+  void swap_context ()
+  {
+    hb_swap (context[0], context[1]);
+    hb_swap (context_len[0], context_len[1]);
+  }
+
   HB_INTERNAL void sort (unsigned int start, unsigned int end, int(*compar)(const hb_glyph_info_t *, const hb_glyph_info_t *));
 
   bool messaging ()
@@ -669,10 +698,6 @@ struct hb_buffer_t
   {
     if (unlikely (start == end))
       return;
-
-    max_ops -= end - start;
-    if (unlikely (max_ops < 0))
-      successful = false;
 
     unsigned cluster_first = infos[start].cluster;
     unsigned cluster_last = infos[end - 1].cluster;
