@@ -225,17 +225,13 @@ simdutf_warn_unused result implementation::validate_ascii_with_errors(
 simdutf_warn_unused bool
 implementation::validate_utf16le_as_ascii(const char16_t *buf,
                                           size_t len) const noexcept {
-  return westmere::utf16::validate_utf16_as_ascii_with_errors<
-             endianness::LITTLE>(buf, len)
-             .error == SUCCESS;
+  return westmere::utf16::validate_utf16_as_ascii<endianness::LITTLE>(buf, len);
 }
 
 simdutf_warn_unused bool
 implementation::validate_utf16be_as_ascii(const char16_t *buf,
                                           size_t len) const noexcept {
-  return westmere::utf16::validate_utf16_as_ascii_with_errors<endianness::BIG>(
-             buf, len)
-             .error == SUCCESS;
+  return westmere::utf16::validate_utf16_as_ascii<endianness::BIG>(buf, len);
 }
 #endif // SIMDUTF_FEATURE_UTF16 && SIMDUTF_FEATURE_ASCII
 
@@ -1090,7 +1086,7 @@ utf8_length_from_latin1_unsplit(const char *input, size_t len) noexcept {
   const uint8_t *str = reinterpret_cast<const uint8_t *>(input);
   size_t answer = len / sizeof(__m128i) * sizeof(__m128i);
   size_t i = 0;
-  if (answer >= 2048) { // long strings optimization
+  if (answer >= 256) { // long strings optimization
     __m128i two_64bits = _mm_setzero_si128();
     while (i + sizeof(__m128i) <= len) {
       __m128i runner = _mm_setzero_si128();
@@ -1219,6 +1215,37 @@ simdutf_warn_unused size_t implementation::utf16_length_from_utf32(
   const __m128i v_ffff0000 = _mm_set1_epi32((uint32_t)0xffff0000);
   size_t pos = 0;
   size_t count = 0;
+  while (pos + 16 <= length) {
+    const size_t max_chunk = size_t(1) << 28;
+    size_t chunk = (length - pos) & ~size_t(15);
+    if (chunk > max_chunk) {
+      chunk = max_chunk;
+    }
+    const size_t chunk_end = pos + chunk;
+    __m128i acc1 = v_00000000;
+    __m128i acc2 = v_00000000;
+    __m128i acc3 = v_00000000;
+    __m128i acc4 = v_00000000;
+    for (; pos < chunk_end; pos += 16) {
+      const __m128i in0 = _mm_loadu_si128((const __m128i *)(input + pos));
+      const __m128i in1 = _mm_loadu_si128((const __m128i *)(input + pos + 4));
+      const __m128i in2 = _mm_loadu_si128((const __m128i *)(input + pos + 8));
+      const __m128i in3 = _mm_loadu_si128((const __m128i *)(input + pos + 12));
+      acc1 = _mm_sub_epi32(
+          acc1, _mm_cmpgt_epi32(_mm_srli_epi32(in0, 16), v_00000000));
+      acc2 = _mm_sub_epi32(
+          acc2, _mm_cmpgt_epi32(_mm_srli_epi32(in1, 16), v_00000000));
+      acc3 = _mm_sub_epi32(
+          acc3, _mm_cmpgt_epi32(_mm_srli_epi32(in2, 16), v_00000000));
+      acc4 = _mm_sub_epi32(
+          acc4, _mm_cmpgt_epi32(_mm_srli_epi32(in3, 16), v_00000000));
+    }
+    __m128i acc =
+        _mm_add_epi32(_mm_add_epi32(acc1, acc2), _mm_add_epi32(acc3, acc4));
+    acc = _mm_add_epi32(acc, _mm_shuffle_epi32(acc, 0x4e));
+    acc = _mm_add_epi32(acc, _mm_shuffle_epi32(acc, 0xb1));
+    count += chunk + uint32_t(_mm_cvtsi128_si32(acc));
+  }
   for (; pos + 4 <= length; pos += 4) {
     __m128i in = _mm_loadu_si128((__m128i *)(input + pos));
     const __m128i surrogate_bytemask =
@@ -1236,7 +1263,7 @@ simdutf_warn_unused size_t implementation::utf16_length_from_utf32(
 #if SIMDUTF_FEATURE_UTF8 && SIMDUTF_FEATURE_UTF32
 simdutf_really_inline size_t
 utf32_length_from_utf8_unsplit(const char *input, size_t length) noexcept {
-  return utf8::count_code_points(input, length);
+  return utf8::count_code_points_bytemask(input, length);
 }
 
 simdutf_warn_unused size_t implementation::utf32_length_from_utf8(

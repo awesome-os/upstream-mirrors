@@ -199,6 +199,9 @@ convert_utf8_1_to_2_byte_to_utf16(uint8x16_t in, size_t shufutf8_idx) {
 #if SIMDUTF_FEATURE_UTF8
   #include "generic/utf8.h"
 #endif // SIMDUTF_FEATURE_UTF8
+#if SIMDUTF_FEATURE_UTF8 && SIMDUTF_FEATURE_UTF32
+  #include "generic/utf32.h"
+#endif // SIMDUTF_FEATURE_UTF8 && SIMDUTF_FEATURE_UTF32
 #if SIMDUTF_FEATURE_UTF8 && SIMDUTF_FEATURE_LATIN1
   // transcoding from UTF-8 to Latin 1
   #include "generic/utf8_to_latin1/utf8_to_latin1.h"
@@ -1109,7 +1112,56 @@ simdutf_warn_unused size_t implementation::count_utf16be(
 #if SIMDUTF_FEATURE_UTF8
 simdutf_warn_unused size_t
 implementation::count_utf8(const char *input, size_t length) const noexcept {
-  return utf8::count_code_points(input, length);
+  const int8x16_t cont_threshold = vdupq_n_s8(-65);
+  size_t pos = 0;
+  size_t count = 0;
+  while (pos + 16 <= length) {
+    // a drained lane grows by at most 1 per chunk, so capping at 124
+    // chunks so every lane stays within int8_t range.
+    const size_t max_blocks = 124;
+    size_t blocks = (length - pos) / 16;
+    if (blocks > max_blocks) {
+      blocks = max_blocks;
+    }
+    const size_t chunk_end = pos + blocks * 16;
+    int8x16_t acc1 = vdupq_n_s8(0);
+    int8x16_t acc2 = vdupq_n_s8(0);
+    int8x16_t acc3 = vdupq_n_s8(0);
+    int8x16_t acc4 = vdupq_n_s8(0);
+    while (pos + 64 <= chunk_end) {
+      const uint8x16_t in0 =
+          vld1q_u8(reinterpret_cast<const uint8_t *>(input + pos));
+      const uint8x16_t in1 =
+          vld1q_u8(reinterpret_cast<const uint8_t *>(input + pos + 16));
+      const uint8x16_t in2 =
+          vld1q_u8(reinterpret_cast<const uint8_t *>(input + pos + 32));
+      const uint8x16_t in3 =
+          vld1q_u8(reinterpret_cast<const uint8_t *>(input + pos + 48));
+      // adding the negative compare mask subtracts 1 from each lane whose
+      // byte is a continuation byte.
+      acc1 = vaddq_s8(acc1, vreinterpretq_s8_u8(vcleq_s8(
+                                vreinterpretq_s8_u8(in0), cont_threshold)));
+      acc2 = vaddq_s8(acc2, vreinterpretq_s8_u8(vcleq_s8(
+                                vreinterpretq_s8_u8(in1), cont_threshold)));
+      acc3 = vaddq_s8(acc3, vreinterpretq_s8_u8(vcleq_s8(
+                                vreinterpretq_s8_u8(in2), cont_threshold)));
+      acc4 = vaddq_s8(acc4, vreinterpretq_s8_u8(vcleq_s8(
+                                vreinterpretq_s8_u8(in3), cont_threshold)));
+      pos += 64;
+    }
+    while (pos < chunk_end) {
+      const uint8x16_t in =
+          vld1q_u8(reinterpret_cast<const uint8_t *>(input + pos));
+      acc1 = vaddq_s8(acc1, vreinterpretq_s8_u8(vcleq_s8(
+                                vreinterpretq_s8_u8(in), cont_threshold)));
+      pos += 16;
+    }
+    const int8x16_t total =
+        vaddq_s8(vaddq_s8(acc1, acc2), vaddq_s8(acc3, acc4));
+    count +=
+        (chunk_end - (pos - blocks * 16)) - size_t(-int(vaddlvq_s8(total)));
+  }
+  return count + scalar::utf8::count_code_points(input + pos, length - pos);
 }
 simdutf_warn_unused utf8_result implementation::validate_utf8_with_counts(
     const char *buf, size_t len) const noexcept {
@@ -1128,25 +1180,91 @@ simdutf_warn_unused size_t implementation::latin1_length_from_utf8(
 #if SIMDUTF_FEATURE_UTF8 && SIMDUTF_FEATURE_LATIN1
 simdutf_warn_unused size_t implementation::utf8_length_from_latin1(
     const char *input, size_t length) const noexcept {
-  // See
+  // based on the shift-accumulate variants in Lemire's blog post:
   // https://lemire.me/blog/2023/05/15/computing-the-utf-8-size-of-a-latin-1-string-quickly-arm-neon-edition/
-  // credit to Pete Cawley
+  // each lane counts at most 1 per iteration, so batches cap at 255.
   const uint8_t *data = reinterpret_cast<const uint8_t *>(input);
-  uint64_t result = 0;
-  const int lanes = sizeof(uint8x16_t);
-  uint8_t rem = length % lanes;
-  const uint8_t *simd_end = data + (length / lanes) * lanes;
-  const uint8x16_t threshold = vdupq_n_u8(0x80);
-  for (; data < simd_end; data += lanes) {
-    // load 16 bytes
-    uint8x16_t input_vec = vld1q_u8(data);
-    // compare to threshold (0x80)
-    uint8x16_t withhighbit = vcgeq_u8(input_vec, threshold);
-    // vertical addition
-    result -= vaddvq_s8(vreinterpretq_s8_u8(withhighbit));
+  const uint8_t *end = data + length;
+  size_t result = length;
+  while (size_t(end - data) >= 192) {
+    // eight shift-accumulate accumulators plus four
+    // compare/subtract accumulators as USRA is single-pipe on
+    // Neoverse (from the comments on blog)
+    uint8x16_t acc1 = vdupq_n_u8(0), acc2 = vdupq_n_u8(0), acc3 = vdupq_n_u8(0),
+               acc4 = vdupq_n_u8(0), acc5 = vdupq_n_u8(0), acc6 = vdupq_n_u8(0),
+               acc7 = vdupq_n_u8(0), acc8 = vdupq_n_u8(0), acc9 = vdupq_n_u8(0),
+               acc10 = vdupq_n_u8(0), acc11 = vdupq_n_u8(0),
+               acc12 = vdupq_n_u8(0);
+    size_t iterations = size_t(end - data) / 192;
+    if (iterations > 255) {
+      iterations = 255;
+    }
+    for (size_t i = 0; i < iterations; i++) {
+      acc1 = vsraq_n_u8(acc1, vld1q_u8(data), 7);
+      acc2 = vsraq_n_u8(acc2, vld1q_u8(data + 16), 7);
+      acc3 = vsraq_n_u8(acc3, vld1q_u8(data + 32), 7);
+      acc4 = vsraq_n_u8(acc4, vld1q_u8(data + 48), 7);
+      acc5 = vsraq_n_u8(acc5, vld1q_u8(data + 64), 7);
+      acc6 = vsraq_n_u8(acc6, vld1q_u8(data + 80), 7);
+      acc7 = vsraq_n_u8(acc7, vld1q_u8(data + 96), 7);
+      acc8 = vsraq_n_u8(acc8, vld1q_u8(data + 112), 7);
+      acc9 = vsubq_u8(acc9, vcltzq_s8(vld1q_s8(
+                                reinterpret_cast<const int8_t *>(data + 128))));
+      acc10 = vsubq_u8(
+          acc10,
+          vcltzq_s8(vld1q_s8(reinterpret_cast<const int8_t *>(data + 144))));
+      acc11 = vsubq_u8(
+          acc11,
+          vcltzq_s8(vld1q_s8(reinterpret_cast<const int8_t *>(data + 160))));
+      acc12 = vsubq_u8(
+          acc12,
+          vcltzq_s8(vld1q_s8(reinterpret_cast<const int8_t *>(data + 176))));
+      data += 192;
+    }
+    uint16x8_t sum1 = vpaddlq_u8(acc1), sum2 = vpaddlq_u8(acc2),
+               sum3 = vpaddlq_u8(acc3), sum4 = vpaddlq_u8(acc4),
+               sum5 = vpaddlq_u8(acc5), sum6 = vpaddlq_u8(acc6),
+               sum7 = vpaddlq_u8(acc7), sum8 = vpaddlq_u8(acc8),
+               sum9 = vpaddlq_u8(acc9), sum10 = vpaddlq_u8(acc10),
+               sum11 = vpaddlq_u8(acc11), sum12 = vpaddlq_u8(acc12);
+    sum1 = vaddq_u16(sum1, sum2);
+    sum3 = vaddq_u16(sum3, sum4);
+    sum5 = vaddq_u16(sum5, sum6);
+    sum7 = vaddq_u16(sum7, sum8);
+    sum9 = vaddq_u16(sum9, sum10);
+    sum11 = vaddq_u16(sum11, sum12);
+    sum1 = vaddq_u16(vaddq_u16(sum1, sum3), vaddq_u16(sum5, sum7));
+    sum1 = vaddq_u16(sum1, vaddq_u16(sum9, sum11));
+    result += vaddvq_u16(sum1);
   }
-  return result + (length / lanes) * lanes +
-         scalar::latin1::utf8_length_from_latin1((const char *)simd_end, rem);
+  while (size_t(end - data) >= 64) {
+    uint8x16_t acc1 = vdupq_n_u8(0), acc2 = vdupq_n_u8(0), acc3 = vdupq_n_u8(0),
+               acc4 = vdupq_n_u8(0);
+    size_t iterations = size_t(end - data) / 64;
+    if (iterations > 255) {
+      iterations = 255;
+    }
+    for (size_t i = 0; i < iterations; i++) {
+      acc1 = vsraq_n_u8(acc1, vld1q_u8(data), 7);
+      acc2 = vsraq_n_u8(acc2, vld1q_u8(data + 16), 7);
+      acc3 = vsraq_n_u8(acc3, vld1q_u8(data + 32), 7);
+      acc4 = vsraq_n_u8(acc4, vld1q_u8(data + 48), 7);
+      data += 64;
+    }
+    uint16x8_t sum1 = vpaddlq_u8(acc1), sum2 = vpaddlq_u8(acc2);
+    sum1 = vpadalq_u8(sum1, acc3);
+    sum2 = vpadalq_u8(sum2, acc4);
+    result += vaddvq_u16(vaddq_u16(sum1, sum2));
+  }
+  const uint8_t *simd_end = data + (size_t(end - data) / 16) * 16;
+  for (; data < simd_end; data += 16) {
+    const uint8x16_t withhighbit = vcgeq_u8(vld1q_u8(data), vdupq_n_u8(0x80));
+    result += size_t(-int(vaddvq_s8(vreinterpretq_s8_u8(withhighbit))));
+  }
+  for (; data < end; data++) {
+    result += (*data >> 7);
+  }
+  return result;
 }
 #endif // SIMDUTF_FEATURE_UTF8 && SIMDUTF_FEATURE_LATIN1
 
@@ -1219,44 +1337,7 @@ implementation::convert_utf16be_to_utf8_with_replacement(
 #if SIMDUTF_FEATURE_UTF8 && SIMDUTF_FEATURE_UTF32
 simdutf_warn_unused size_t implementation::utf8_length_from_utf32(
     const char32_t *input, size_t length) const noexcept {
-  const uint32x4_t v_7f = vmovq_n_u32((uint32_t)0x7f);
-  const uint32x4_t v_7ff = vmovq_n_u32((uint32_t)0x7ff);
-  const uint32x4_t v_ffff = vmovq_n_u32((uint32_t)0xffff);
-  const uint32x4_t v_1 = vmovq_n_u32((uint32_t)0x1);
-  size_t pos = 0;
-  size_t count = 0;
-  for (; pos + 4 <= length; pos += 4) {
-    uint32x4_t in = vld1q_u32(reinterpret_cast<const uint32_t *>(input + pos));
-    const uint32x4_t ascii_bytes_bytemask = vcleq_u32(in, v_7f);
-    const uint32x4_t one_two_bytes_bytemask = vcleq_u32(in, v_7ff);
-    const uint32x4_t two_bytes_bytemask =
-        veorq_u32(one_two_bytes_bytemask, ascii_bytes_bytemask);
-    const uint32x4_t three_bytes_bytemask =
-        veorq_u32(vcleq_u32(in, v_ffff), one_two_bytes_bytemask);
-
-    const uint16x8_t reduced_ascii_bytes_bytemask =
-        vreinterpretq_u16_u32(vandq_u32(ascii_bytes_bytemask, v_1));
-    const uint16x8_t reduced_two_bytes_bytemask =
-        vreinterpretq_u16_u32(vandq_u32(two_bytes_bytemask, v_1));
-    const uint16x8_t reduced_three_bytes_bytemask =
-        vreinterpretq_u16_u32(vandq_u32(three_bytes_bytemask, v_1));
-
-    const uint16x8_t compressed_bytemask0 =
-        vpaddq_u16(reduced_ascii_bytes_bytemask, reduced_two_bytes_bytemask);
-    const uint16x8_t compressed_bytemask1 =
-        vpaddq_u16(reduced_three_bytes_bytemask, reduced_three_bytes_bytemask);
-
-    size_t ascii_count = count_ones(
-        vgetq_lane_u64(vreinterpretq_u64_u16(compressed_bytemask0), 0));
-    size_t two_bytes_count = count_ones(
-        vgetq_lane_u64(vreinterpretq_u64_u16(compressed_bytemask0), 1));
-    size_t three_bytes_count = count_ones(
-        vgetq_lane_u64(vreinterpretq_u64_u16(compressed_bytemask1), 0));
-
-    count += 16 - 3 * ascii_count - 2 * two_bytes_count - three_bytes_count;
-  }
-  return count +
-         scalar::utf32::utf8_length_from_utf32(input + pos, length - pos);
+  return utf32::utf8_length_from_utf32(input, length);
 }
 #endif // SIMDUTF_FEATURE_UTF8 && SIMDUTF_FEATURE_UTF32
 
@@ -1264,19 +1345,47 @@ simdutf_warn_unused size_t implementation::utf8_length_from_utf32(
 simdutf_warn_unused size_t implementation::utf16_length_from_utf32(
     const char32_t *input, size_t length) const noexcept {
   const uint32x4_t v_ffff = vmovq_n_u32((uint32_t)0xffff);
-  const uint32x4_t v_1 = vmovq_n_u32((uint32_t)0x1);
   size_t pos = 0;
   size_t count = 0;
-  for (; pos + 4 <= length; pos += 4) {
-    uint32x4_t in = vld1q_u32(reinterpret_cast<const uint32_t *>(input + pos));
-    const uint32x4_t surrogate_bytemask = vcgtq_u32(in, v_ffff);
-    const uint16x8_t reduced_bytemask =
-        vreinterpretq_u16_u32(vandq_u32(surrogate_bytemask, v_1));
-    const uint16x8_t compressed_bytemask =
-        vpaddq_u16(reduced_bytemask, reduced_bytemask);
-    size_t surrogate_count = count_ones(
-        vgetq_lane_u64(vreinterpretq_u64_u16(compressed_bytemask), 0));
-    count += 4 + surrogate_count;
+  while (pos + 4 <= length) {
+    // a lane of one accumulator grows by at most 1 per 4 blocks, plus
+    // fewer than 4 tail blocks into acc, capping the chunk so no lane can
+    // wrap uint32_t.
+    const size_t max_blocks = static_cast<size_t>(uint32_t(-1)) / 4;
+    size_t blocks = (length - pos) / 4;
+    if (blocks > max_blocks) {
+      blocks = max_blocks;
+    }
+    const size_t chunk_end = pos + blocks * 4;
+    uint32x4_t acc1 = vmovq_n_u32(0);
+    uint32x4_t acc2 = vmovq_n_u32(0);
+    uint32x4_t acc3 = vmovq_n_u32(0);
+    uint32x4_t acc4 = vmovq_n_u32(0);
+    while (pos + 16 <= chunk_end) {
+      const uint32x4_t in0 =
+          vld1q_u32(reinterpret_cast<const uint32_t *>(input + pos));
+      const uint32x4_t in1 =
+          vld1q_u32(reinterpret_cast<const uint32_t *>(input + pos + 4));
+      const uint32x4_t in2 =
+          vld1q_u32(reinterpret_cast<const uint32_t *>(input + pos + 8));
+      const uint32x4_t in3 =
+          vld1q_u32(reinterpret_cast<const uint32_t *>(input + pos + 12));
+      // subtracting the compare mask adds 1 to each lane whose
+      // corresponding code point exceeds U+FFFF
+      acc1 = vsubq_u32(acc1, vcgtq_u32(in0, v_ffff));
+      acc2 = vsubq_u32(acc2, vcgtq_u32(in1, v_ffff));
+      acc3 = vsubq_u32(acc3, vcgtq_u32(in2, v_ffff));
+      acc4 = vsubq_u32(acc4, vcgtq_u32(in3, v_ffff));
+      pos += 16;
+    }
+    while (pos < chunk_end) {
+      uint32x4_t in =
+          vld1q_u32(reinterpret_cast<const uint32_t *>(input + pos));
+      acc1 = vsubq_u32(acc1, vcgtq_u32(in, v_ffff));
+      pos += 4;
+    }
+    count += (chunk_end - (pos - blocks * 4)) + vaddlvq_u32(acc1) +
+             vaddlvq_u32(acc2) + vaddlvq_u32(acc3) + vaddlvq_u32(acc4);
   }
   return count +
          scalar::utf32::utf16_length_from_utf32(input + pos, length - pos);
@@ -1286,7 +1395,7 @@ simdutf_warn_unused size_t implementation::utf16_length_from_utf32(
 #if SIMDUTF_FEATURE_UTF8 && SIMDUTF_FEATURE_UTF32
 simdutf_warn_unused size_t implementation::utf32_length_from_utf8(
     const char *input, size_t length) const noexcept {
-  return utf8::count_code_points(input, length);
+  return count_utf8(input, length);
 }
 #endif // SIMDUTF_FEATURE_UTF8 && SIMDUTF_FEATURE_UTF32
 

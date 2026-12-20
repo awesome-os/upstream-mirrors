@@ -147,7 +147,8 @@ namespace internal {
   (SIMDUTF_IMPLEMENTATION_ICELAKE + SIMDUTF_IMPLEMENTATION_HASWELL +           \
        SIMDUTF_IMPLEMENTATION_WESTMERE + SIMDUTF_IMPLEMENTATION_ARM64 +        \
        SIMDUTF_IMPLEMENTATION_PPC64 + SIMDUTF_IMPLEMENTATION_LSX +             \
-       SIMDUTF_IMPLEMENTATION_LASX + SIMDUTF_IMPLEMENTATION_FALLBACK ==        \
+       SIMDUTF_IMPLEMENTATION_LASX + SIMDUTF_IMPLEMENTATION_RVV +              \
+       SIMDUTF_IMPLEMENTATION_FALLBACK ==                                      \
    1)
 
 #if SIMDUTF_IMPLEMENTATION_ICELAKE
@@ -273,6 +274,9 @@ simdutf_really_inline static const implementation *get_single_implementation() {
   #endif
   #if SIMDUTF_IMPLEMENTATION_LSX
   get_lsx_singleton();
+  #endif
+  #if SIMDUTF_IMPLEMENTATION_RVV
+  get_rvv_singleton();
   #endif
   #if SIMDUTF_IMPLEMENTATION_FALLBACK
   get_fallback_singleton();
@@ -1861,7 +1865,10 @@ simdutf_warn_unused result atomic_base64_to_binary_safe_impl(
       break;
     }
   }
-  if (size_t(input - input_init) != length_init) {
+  if (size_t(input - input_init) != length_init &&
+      r.error == error_code::SUCCESS &&
+      !((options & base64_default_accept_garbage) != 0 && input > input_init &&
+        *(input - 1) == '=')) {
     // We did not process all input characters. In such case, we
     // should not end with an ignorable character. See
     // https://tc39.es/proposal-arraybuffer-base64/spec/#sec-frombase64

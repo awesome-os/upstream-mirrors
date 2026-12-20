@@ -427,6 +427,29 @@ simdutf_constexpr23 full_result base64_tail_decode_impl(
 }
 
 template <class char_type>
+simdutf_never_inline size_t decode_quanta_before_error(
+    char *dst, char *buffer, char *bufferptr, const char_type *src,
+    const char_type *error, const uint8_t *to_base64) {
+  for (; src < error; src++) {
+    const uint8_t v = to_base64[uint8_t(*src)];
+    if (v <= 63) {
+      *bufferptr++ = char(v);
+    }
+  }
+  size_t written = 0;
+  for (const char *q = buffer; q + 4 <= bufferptr; q += 4, written += 3) {
+    const uint32_t triple = (uint32_t(uint8_t(q[0])) << 3 * 6) +
+                            (uint32_t(uint8_t(q[1])) << 2 * 6) +
+                            (uint32_t(uint8_t(q[2])) << 1 * 6) +
+                            (uint32_t(uint8_t(q[3])) << 0 * 6);
+    dst[written] = static_cast<char>((triple >> 16) & 0xFF);
+    dst[written + 1] = static_cast<char>((triple >> 8) & 0xFF);
+    dst[written + 2] = static_cast<char>(triple & 0xFF);
+  }
+  return written;
+}
+
+template <class char_type>
 simdutf_constexpr23 full_result base64_tail_decode(
     char *dst, const char_type *src, size_t length,
     size_t padding_characters, // number of padding characters
@@ -957,15 +980,14 @@ base64_to_binary_details_impl(
 
 template <typename char_type>
 simdutf_constexpr23 simdutf_warn_unused full_result
-base64_to_binary_details_safe_impl(
+base64_to_binary_details_safe_reduced(
     const char_type *input, size_t length, char *output, size_t outlen,
-    base64_options options,
-    last_chunk_handling_options last_chunk_options) noexcept {
+    base64_options options, last_chunk_handling_options last_chunk_options,
+    reduced_input ri) noexcept {
   const bool ignore_garbage =
       (options == base64_options::base64_url_accept_garbage) ||
       (options == base64_options::base64_default_accept_garbage) ||
       (options == base64_options::base64_default_or_url_accept_garbage);
-  auto ri = simdutf::scalar::base64::find_end(input, length, options);
   size_t equallocation = ri.equallocation;
   size_t equalsigns = ri.equalsigns;
   length = ri.srclen;
@@ -1010,6 +1032,131 @@ base64_to_binary_details_safe_impl(
     }
   }
   return r;
+}
+
+// Garbage mode stops at the first '='. Searching the whole remaining input for
+// it is O(length) per call, quadratic when a caller streams a long input into
+// a small buffer. Counting alphabet characters first, then searching that
+// prefix, scans the same bytes twice and is slower whenever one vectorized
+// search would have done. This walks growing windows instead. A window with
+// no '=' is decoded as full quanta, so a quantum split by the cut is retried
+// in the next window. A window that contains '=' is the end of the logical
+// input: bytes after it are not scanned. Not inlined: a short input, or an
+// output buffer that can hold the input, returns from one search and must not
+// carry this loop.
+template <typename char_type>
+simdutf_never_inline simdutf_constexpr23 simdutf_warn_unused full_result
+base64_to_binary_details_safe_windows(
+    const char_type *input, size_t length, char *output, size_t outlen,
+    base64_options options, last_chunk_handling_options last_chunk_options,
+    size_t window) noexcept {
+  size_t input_count = 0;
+  size_t output_count = 0;
+  while (window < length - input_count) {
+    const char_type *src = input + input_count;
+    const reduced_input ri = find_end(src, window, options);
+    if (ri.equalsigns > 0) {
+      full_result r = base64_to_binary_details_safe_reduced(
+          src, window, output + output_count, outlen - output_count, options,
+          last_chunk_options, ri);
+      r.input_count += input_count;
+      r.output_count += output_count;
+      return r;
+    }
+    // No '=' in this window. Full quanta only: a partial quantum is rewound
+    // and decoded again with the next window, under the caller's policy.
+    const full_result decoded = base64_tail_decode_safe(
+        output + output_count, outlen - output_count, src, window, 0, options,
+        last_chunk_handling_options::only_full_chunks);
+    if (decoded.error != error_code::SUCCESS) {
+      return {decoded.error, input_count + decoded.input_count,
+              output_count + decoded.output_count, decoded.padding_error};
+    }
+    input_count += decoded.input_count;
+    output_count += decoded.output_count;
+    if (input_count >= length) {
+      return {error_code::SUCCESS, input_count, output_count};
+    }
+    // The next window starts where this one stopped. A run of ignorables, or
+    // a quantum cut in half, consumed nothing and is searched again. Once the
+    // window is a large fraction of what remains, one search of that tail
+    // finishes the call.
+    const size_t left = length - input_count;
+    if (window > left / 8) {
+      break;
+    }
+    window *= 8;
+  }
+  full_result r = base64_to_binary_details_safe_reduced(
+      input + input_count, length - input_count, output + output_count,
+      outlen - output_count, options, last_chunk_options,
+      find_end(input + input_count, length - input_count, options));
+  r.input_count += input_count;
+  r.output_count += output_count;
+  return r;
+}
+
+template <typename char_type>
+simdutf_never_inline simdutf_constexpr23 simdutf_warn_unused full_result
+base64_to_binary_details_safe_long_tail(
+    const char_type *input, size_t length, char *output, size_t outlen,
+    base64_options options,
+    last_chunk_handling_options last_chunk_options) noexcept {
+  const full_result r =
+      base64_tail_decode_safe(output, outlen, input, length, 0, options,
+                              last_chunk_handling_options::only_full_chunks);
+  if (r.error == error_code::OUTPUT_BUFFER_TOO_SMALL ||
+      (r.error == error_code::INVALID_BASE64_CHARACTER &&
+       input[r.input_count] != '=')) {
+    return r;
+  }
+  return base64_to_binary_details_safe_reduced(
+      input, length, output, outlen, options, last_chunk_options,
+      find_end(input, length, options));
+}
+
+template <typename char_type>
+simdutf_constexpr23 simdutf_warn_unused full_result
+base64_to_binary_details_safe_impl(
+    const char_type *input, size_t length, char *output, size_t outlen,
+    base64_options options,
+    last_chunk_handling_options last_chunk_options) noexcept {
+  const bool ignore_garbage =
+      (options == base64_options::base64_url_accept_garbage) ||
+      (options == base64_options::base64_default_accept_garbage) ||
+      (options == base64_options::base64_default_or_url_accept_garbage);
+  // One search when the output can hold the input. (outlen / 3) * 4
+  // alphabet characters fill the buffer, and 64 more cover a short run of
+  // ignorables. Shorter inputs take that same search. A longer input is
+  // searched in growing windows, so a small buffer stops once it is full.
+  constexpr size_t slack = 64;
+  if (length > slack) {
+    const size_t quanta = outlen / 3;
+    if (quanta <= ((size_t)-1 - slack) / 4) {
+      const size_t bound = quanta * 4 + slack;
+      if (bound < length) {
+        if (ignore_garbage) {
+          return base64_to_binary_details_safe_windows(
+              input, length, output, outlen, options, last_chunk_options,
+              bound);
+        }
+        const size_t skipped = length - bound;
+        reduced_input ri = find_end(input + skipped, bound, options);
+        if (ri.srclen == 0) {
+          return base64_to_binary_details_safe_long_tail(
+              input, length, output, outlen, options, last_chunk_options);
+        }
+        ri.equallocation += skipped;
+        ri.srclen += skipped;
+        ri.full_input_length += skipped;
+        return base64_to_binary_details_safe_reduced(
+            input, length, output, outlen, options, last_chunk_options, ri);
+      }
+    }
+  }
+  return base64_to_binary_details_safe_reduced(
+      input, length, output, outlen, options, last_chunk_options,
+      find_end(input, length, options));
 }
 
 simdutf_warn_unused simdutf_constexpr23 size_t
