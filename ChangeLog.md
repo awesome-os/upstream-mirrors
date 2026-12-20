@@ -1,3 +1,18 @@
+3.2.3
+=====
+
+### Significant changes relative to 3.2.2:
+
+1. Fixed a regression introduced by 3.2.2[7] whereby, when using
+`jpeg*_skip_scanlines()` to skip certain groups of scanlines while using 4:2:0
+merged upsampling with a scaling factor of 9/8, 11/8, 13/8, or 15/8, the wrong
+number of scanlines were skipped and/or skipped scanlines were returned in
+subsequent calls to `jpeg*_read_scanlines()`.  More specifically, 3.2.2[7]
+enabled context rows when using 4:2:0 merged upsampling with a scaling factor
+of 9/8, 11/8, 13/8, or 15/8, which exposed an oversight whereby 3.2.1[9] was
+not applied if context rows were enabled.
+
+
 3.2.2
 =====
 
@@ -68,6 +83,20 @@ decompressed.
 10. `tj3TransformBufSize()` now accounts for the size of all APP2 markers and
 ICC headers if the ICC profile is split across multiple APP2 data segments
 ("chunks"), which is the case for profiles larger than 65519 bytes.
+
+11. The PNG reader (which is used by cjpeg and `tj3LoadImage*()`) now rejects
+interlaced PNG images, which are not yet supported.  This addresses an issue
+whereby attempting to use `tj3LoadImage*()` to load an interlaced PNG image
+caused the packed-pixel buffer to contain uninitialized memory.
+
+12. Fixed an issue whereby the two-pass color quantizer (legacy feature) read
+from uninitialized memory when decompressing two scanlines at a time from a
+JPEG image with a vertical sampling factor of 4 to an output image with a
+height 1 less than a multiple of 4.  It is conceivable that, under certain rare
+circumstances, this might have caused an out-of-bounds array access when
+decompressing a 12-bit-per-sample JPEG image with the aforementioned
+specifications.  In practice, however, the issue was only detectable with ASan
+or MSan.
 
 
 3.2.1
