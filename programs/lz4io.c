@@ -15,8 +15,7 @@
   GNU General Public License for more details.
 
   You should have received a copy of the GNU General Public License along
-  with this program; if not, write to the Free Software Foundation, Inc.,
-  51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
+  with this program; if not, see <https://www.gnu.org/licenses/>.
 
   You can contact the author at :
   - LZ4 source repository : https://github.com/lz4/lz4
@@ -543,6 +542,11 @@ static FILE* LZ4IO_openSrcFile(const UTIL_dir_t* dir, const char* srcFileName, i
     return f;
 }
 
+static void LZ4IO_closeSrcFile(FILE* f)
+{
+    if (f != NULL && f != stdin) fclose(f);
+}
+
 /* @return : 1 if @dstFileName designates the file @srcFileName (same name, link, ...) :
  *           opening it for writing would truncate the source before it is read */
 static int LZ4IO_isSameFile(const UTIL_dir_t* dir, const char* srcFileName, const char* dstFileName)
@@ -602,15 +606,36 @@ LZ4IO_openDstFile(const UTIL_dir_t* dir, const char* dstFileName, const LZ4IO_pr
 #if PLATFORM_POSIX_VERSION >= 1
         {
             stat_t srcStat;
-            int const flags = O_WRONLY | O_CREAT
-                            | ((overwrite || LZ4IO_isDevNull(dstFileName)) ? O_TRUNC : O_EXCL);
-            /* a new file stays private until the source's permissions are copied, once it is complete */
-            int const mode = (srcFileName != NULL && !LZ4IO_isStdin(srcFileName)
-                           && !LZ4IO_isDevNull(dstFileName) && UTIL_getFileStatAt(dir, srcFileName, &srcStat))
-                           ? (S_IRUSR | S_IWUSR) : 0666;
-            int const fd = UTIL_openAt(dir, dstFileName, flags, mode);
-            f = (fd < 0) ? NULL : fdopen(fd, "wb");
-            if (f == NULL && fd >= 0) close(fd);
+            int createNew = !LZ4IO_isDevNull(dstFileName);
+            /* Like gzip/xz, overwrite creates a new inode rather than truncating in place,
+             * so a pre-existing file's permissions/readers are not inherited and symlinks
+             * are replaced rather than followed. */
+            if (overwrite && createNew) {
+                struct stat dstStat;
+                if (UTIL_lstatAt(dir, dstFileName, &dstStat) == 0) {
+                    if (S_ISREG(dstStat.st_mode) || (S_ISLNK(dstStat.st_mode) && !UTIL_isInSubdir(dir))) {
+                        if (UTIL_removeAt(dir, dstFileName) != 0 && errno != ENOENT) {
+                            DISPLAYLEVEL(1, "%s: %s\n", dstFileName, strerror(errno));
+                            return NULL;
+                        }
+                    } else {
+                        /* Special files (FIFO, device) and directories are not unlinked;
+                         * symlinks below -r fail with O_NOFOLLOW in UTIL_openAt(). */
+                        createNew = 0;
+                    }
+                } else if (errno != ENOENT) {
+                    createNew = 0;
+                }
+            }
+            {   int const flags = O_WRONLY | O_CREAT | (createNew ? O_EXCL : O_TRUNC);
+                /* a new file stays private until the source's permissions are copied, once it is complete */
+                int const mode = (srcFileName != NULL && !LZ4IO_isStdin(srcFileName)
+                               && !LZ4IO_isDevNull(dstFileName) && UTIL_getFileStatAt(dir, srcFileName, &srcStat))
+                               ? (S_IRUSR | S_IWUSR) : 0666;
+                int const fd = UTIL_openAt(dir, dstFileName, flags, mode);
+                f = (fd < 0) ? NULL : fdopen(fd, "wb");
+                if (f == NULL && fd >= 0) close(fd);
+            }
         }
 #else
         (void)overwrite;
@@ -1095,8 +1120,8 @@ LZ4IO_finishFile(FILE* srcFile, const LZ4IO_srcState_t* srcState,
     /* before closing : once closed, the output name could designate another file (ex: replaced by a link) */
     if (copyStat && !writeError) UTIL_setFDStat(UTIL_fileno(dstFile), dstFileName, &srcState->st);
 #endif
-    if (!dstShared && fclose(dstFile)) writeError = 1;
-    fclose(srcFile);
+    if (!dstShared && dstFile != stdout && fclose(dstFile)) writeError = 1;
+    LZ4IO_closeSrcFile(srcFile);
     if (!success) return;   /* source kept */
     if (writeError) END_PROCESS(49, "Write error : cannot write %s", dstFileName);
 
@@ -1154,7 +1179,7 @@ static int LZ4IO_compressLegacy_internal(unsigned long long* readSize,
     foutput = LZ4IO_openDstFile(dir, output_filename, prefs, input_filename);
     if (foutput == NULL) {
         /* write file error : recoverable */
-        fclose(finput);
+        LZ4IO_closeSrcFile(finput);
         clResult = 1;
         goto _cfl_clean;
     }
@@ -1376,7 +1401,7 @@ static void* LZ4IO_createDict(size_t* dictSize, const char* dictFilename)
         memcpy(dictBuf + circularBufSize - dictStart, circularBuf, dictLen - (circularBufSize - dictStart));
     }
 
-    fclose(dictFile);
+    LZ4IO_closeSrcFile(dictFile);
     free(circularBuf);
 
     return dictBuf;
@@ -1814,7 +1839,7 @@ LZ4IO_compressFilename_extRess(unsigned long long* inStreamSize,
     if (srcFile == NULL) return 1;
     srcState = LZ4IO_getSrcState(srcFile);
     dstFile = LZ4IO_openDstFile(dir, dstFileName, io_prefs, srcFileName);
-    if (dstFile == NULL) { fclose(srcFile); return 1; }
+    if (dstFile == NULL) { LZ4IO_closeSrcFile(srcFile); return 1; }
 
     /* Input : memory-mapped when possible (frames cut into jobs only, so that output doesn't depend on it) */
     memset(&input, 0, sizeof(input));
@@ -1858,7 +1883,7 @@ LZ4IO_compressFilename_extRess(unsigned long long* inStreamSize,
                         prefs.frameInfo.contentChecksumFlag == LZ4F_contentChecksumEnabled, frameTail + 4);
         LZ4IO_unmapInput(&input);
         if (inconsistent) {   /* inconsistent output is removed */
-            fclose(srcFile);
+            LZ4IO_closeSrcFile(srcFile);
             if (!LZ4IO_isStdout(dstFileName)) fclose(dstFile);
             if (!LZ4IO_isStdout(dstFileName) && !LZ4IO_isDevNull(dstFileName)) (void)UTIL_removeAt(dir, dstFileName);
             END_PROCESS(54, "%s : file modified during compression (memory-mapped) : output removed ; see --no-mmap", srcFileName);
@@ -2549,27 +2574,41 @@ static void LZ4IO_writeDecodedLZ4FChunk(void* arg)
     free(ctw);
 }
 
+#define HASH_SLICE_MAX 128          /* max hashed frames packed per output buffer */
+#define OUTBUFF_PACK_LIMIT (512 KB) /* cap packed frames per buffer : keeps the 3-buffer ring cache-hot and low-latency */
+
 typedef struct {
     const void* ptr;
     size_t size;
-    int frameStart;
-    int frameEnd;
     unsigned storedChecksum;   /* frameEnd only */
+    unsigned char frameStart;
+    unsigned char frameEnd;
+} LZ4FHashSlice;
+
+typedef struct {
     XXH32_state_t* xxh;
+    size_t nbSlices;
+    LZ4FHashSlice slices[HASH_SLICE_MAX];
 } LZ4FChunkToHash;
 
 /* hashing thread : content checksum of decoded buffers, while the writing thread writes them ;
- * @arg == NULL : buffer of a frame not hashed (see PBUFFERS_NB).
+ * @arg == NULL : buffer of frames not hashed (see PBUFFERS_NB).
  * Also invoked by the decoding thread, while there is no hashing thread (see LZ4IO_frameCheck_t) */
 static void LZ4IO_hashDecodedLZ4FChunk(void* arg)
 {
     LZ4FChunkToHash* const cth = (LZ4FChunkToHash*)arg;
+    size_t i;
     if (cth == NULL) return;
     if (!TPool_jobError()) {
-        if (cth->frameStart) XXH32_reset(cth->xxh, 0);
-        XXH32_update(cth->xxh, cth->ptr, cth->size);
-        if (cth->frameEnd && (XXH32_digest(cth->xxh) != cth->storedChecksum))
-            JOB_ERROR(34, "Decompression error : ERROR_contentChecksum_invalid");   /* as when verified by liblz4 */
+        for (i = 0; i < cth->nbSlices; i++) {
+            const LZ4FHashSlice* const sl = &cth->slices[i];
+            if (sl->frameStart) XXH32_reset(cth->xxh, 0);
+            XXH32_update(cth->xxh, sl->ptr, sl->size);
+            if (sl->frameEnd && (XXH32_digest(cth->xxh) != sl->storedChecksum)) {
+                JOB_ERROR(34, "Decompression error : ERROR_contentChecksum_invalid");   /* as when verified by liblz4 */
+                break;
+            }
+        }
     }
     free(cth);
 }
@@ -2578,10 +2617,11 @@ static void LZ4IO_hashDecodedLZ4FChunk(void* arg)
  * and still verifies block checksums.
  * A frame is known after the LZ4F_decompress() invocation which decodes its header, even if this invocation
  * outputs data, or ends the frame (LZ4F_getFrameInfo() still provides its parameters) : all its output is hashed once.
- * The hashing thread, in parallel with the writing thread, is created for the first frame
- * which doesn't end within its first output buffer : until then, the decoding thread hashes small frames itself,
- * so that small files don't each create a thread.
- * An invocation never goes beyond the end of a frame : each output buffer belongs to a single frame.
+ * The hashing thread, in parallel with the writing thread, is created for the first buffer with multiple
+ * hashed frames or a frame which doesn't end within its first output buffer : until then, the decoding thread
+ * hashes a single small frame itself, so that small single-frame inputs don't create a thread.
+ * Consecutive small frames are packed into the same output buffer ; their checksum slices are recorded in
+ * LZ4FChunkToHash and verified in order.
  * State of the decoding thread, kept from one input buffer to the next. */
 typedef struct {
     int hashAllowed;        /* 0 : content checksums skipped (--no-frame-crc, --no-crc) */
@@ -2630,62 +2670,95 @@ static void LZ4IO_decompressLZ4FChunk(void* arg)
 {
     LZ4FChunk* const lz4fc = (LZ4FChunk*)arg;
     LZ4IO_frameCheck_t* const fc = lz4fc->fc;
-    const char* inPtr = (const char*)lz4fc->inBuffer;
+    const char* const inPtr = (const char*)lz4fc->inBuffer;
+    LZ4F_decompressOptions_t dOpt;
     size_t pos = 0;
 
+    memset(&dOpt, 0, sizeof(dOpt));
+    /* liblz4 forgets it at each new frame : passed at every invocation */
+    dOpt.skipChecksums = fc->skipBlockChecksums ? LZ4F_skipAllChecksums   /* --no-crc */
+                                                : LZ4F_skipContentChecksum;  /* verified by lz4 (see LZ4IO_frameCheck_t), or not at all */
+
     while ((pos < lz4fc->inSize) && !TPool_jobError()) {  /* still to read */
-        size_t remainingInSize = lz4fc->inSize - pos;
         Buffer b = BufPool_getBuffer(lz4fc->bp);
-        LZ4F_decompressOptions_t dOpt;
-        int frameEnd;
+        LZ4FChunkToHash* cth = NULL;
         if (b.capacity != OUTBUFF_SIZE) {
             JOB_ERROR(33, "Could not allocate output buffer!");
             break;
         }
         assert(b.size == 0);
-        b.size = b.capacity;
-        memset(&dOpt, 0, sizeof(dOpt));
-        /* liblz4 forgets it at each new frame : set it at every invocation */
-        dOpt.skipChecksums = fc->skipBlockChecksums ? LZ4F_skipAllChecksums   /* --no-crc */
-                                                    : LZ4F_skipContentChecksum;  /* verified by lz4 (see LZ4IO_frameCheck_t), or not at all */
-        {   size_t nextToLoad = LZ4F_decompress_usingDict(lz4fc->dctx,
-                                b.ptr, &b.size,
-                                inPtr + pos, &remainingInSize,
-                                lz4fc->dictBuffer, lz4fc->dictBufferSize,
-                                &dOpt);
-            if (LZ4F_isError(nextToLoad)) {
-                /* includes frameType_unknown : data following a frame which isn't a frame nor a skippable frame,
-                 * ex : a legacy frame, not supported after a frame (see lz4.1, Concatenation, and AGENTS.md) */
-                JOB_ERROR(34, "Decompression error : %s", LZ4F_getErrorName(nextToLoad));
-                break;
+
+        /* Pack consecutive frames into the same output buffer so small
+         * concatenated frames don't each trigger write/hash thread round-trips. */
+        while ((pos < lz4fc->inSize) && (b.size < b.capacity)) {
+            size_t remainingInSize = lz4fc->inSize - pos;
+            size_t outSize = b.capacity - b.size;
+            char* const outPtr = (char*)b.ptr + b.size;
+            int frameEnd;
+            {   size_t const nextToLoad = LZ4F_decompress_usingDict(lz4fc->dctx,
+                                    outPtr, &outSize,
+                                    inPtr + pos, &remainingInSize,
+                                    lz4fc->dictBuffer, lz4fc->dictBufferSize,
+                                    &dOpt);
+                if (LZ4F_isError(nextToLoad)) {
+                    /* includes frameType_unknown : data following a frame which isn't a frame nor a skippable frame,
+                     * ex : a legacy frame, not supported after a frame (see lz4.1, Concatenation, and AGENTS.md) */
+                    JOB_ERROR(34, "Decompression error : %s", LZ4F_getErrorName(nextToLoad));
+                    break;
+                }
+                *lz4fc->lastStatus = nextToLoad;
+                frameEnd = (nextToLoad == 0);
             }
-            *lz4fc->lastStatus = nextToLoad;
-            frameEnd = (nextToLoad == 0);
+            assert(remainingInSize <= lz4fc->inSize - pos);
+            LZ4IO_keepFrameTail(fc->tail, inPtr + pos, remainingInSize);
+            pos += remainingInSize;
+            assert(outSize <= b.capacity - b.size);
+            b.size += outSize;
+            if (!fc->frameKnown) LZ4IO_checkFrame(fc, lz4fc->dctx);
+            assert(fc->frameKnown || outSize == 0);   /* no output before the header is decoded */
+
+            if (fc->hashing) {
+                if (cth == NULL) {
+                    cth = (LZ4FChunkToHash*)malloc(sizeof(*cth));
+                    if (cth == NULL) {
+                        JOB_ERROR(35, "Allocation error : can't describe new write job");
+                        break;
+                    }
+                    cth->xxh = fc->xxh;
+                    cth->nbSlices = 0;
+                }
+                assert(cth->nbSlices < HASH_SLICE_MAX);
+                {   LZ4FHashSlice* const sl = &cth->slices[cth->nbSlices++];
+                    sl->ptr = outPtr;
+                    sl->size = outSize;
+                    sl->frameStart = (unsigned char)fc->hashStart;
+                    sl->frameEnd = (unsigned char)frameEnd;
+                    sl->storedChecksum = frameEnd ? LZ4IO_readLE32(fc->tail) : 0;
+                }
+            }
+            fc->hashStart = 0;
+            if (frameEnd) {
+                fc->frameKnown = 0;
+                fc->hashing = 0;
+                if (b.size >= OUTBUFF_PACK_LIMIT) break;
+            }
+            if (cth && (cth->nbSlices == HASH_SLICE_MAX)) break;
         }
-        assert(remainingInSize <= lz4fc->inSize - pos);
-        LZ4IO_keepFrameTail(fc->tail, inPtr + pos, remainingInSize);
-        pos += remainingInSize;
-        assert(b.size <= b.capacity);
-        if (!fc->frameKnown) LZ4IO_checkFrame(fc, lz4fc->dctx);
-        assert(fc->frameKnown || b.size == 0);   /* no output before the header is decoded */
+        /* Flush any valid output decoded before an error (e.g. garbage following a valid frame) */
+        if (TPool_jobError() && (b.size == 0)) {
+            free(cth);
+            break;
+        }
 
         /* push to hashing and write threads */
         {   LZ4FChunkToWrite* const ctw = (LZ4FChunkToWrite*)malloc(sizeof(*ctw));
-            LZ4FChunkToHash* const cth = fc->hashing ? (LZ4FChunkToHash*)malloc(sizeof(*cth)) : NULL;
-            if (ctw==NULL || (fc->hashing && cth==NULL)) {
-                free(ctw); free(cth);
+            if (ctw == NULL) {
+                free(cth);
                 JOB_ERROR(35, "Allocation error : can't describe new write job");
                 break;
             }
-            if (cth) {
-                cth->ptr = b.ptr;
-                cth->size = b.size;
-                cth->frameStart = fc->hashStart;
-                cth->frameEnd = frameEnd;
-                cth->storedChecksum = frameEnd ? LZ4IO_readLE32(fc->tail) : 0;
-                cth->xxh = fc->xxh;
-            }
-            if (cth && (fc->hPool == NULL) && !(cth->frameStart && cth->frameEnd))
+            if (cth && (fc->hPool == NULL)
+              && ((cth->nbSlices > 1) || !(cth->slices[0].frameStart && cth->slices[0].frameEnd)))
                 fc->hPool = TPool_create(1, OUTBUFF_QUEUE);   /* if it fails : hashed by the decoding thread */
             if (fc->hPool) {
                 TPool_submitJob(fc->hPool, LZ4IO_hashDecodedLZ4FChunk, cth);   /* every buffer : see PBUFFERS_NB */
@@ -2700,11 +2773,6 @@ static void LZ4IO_decompressLZ4FChunk(void* arg)
             ctw->writeError = lz4fc->writeError;
             ctw->totalSize = lz4fc->totalSize;
             TPool_submitJob(lz4fc->wPool, LZ4IO_writeDecodedLZ4FChunk, ctw);
-        }
-        fc->hashStart = 0;
-        if (frameEnd) {
-            fc->frameKnown = 0;
-            fc->hashing = 0;
         }
     }
 
@@ -3066,7 +3134,7 @@ LZ4IO_decompressSrcFile(unsigned long long* outGenSize,
         foutput = ress->dstFile;   /* shared destination (stdout, /dev/null) : already open */
     } else {
         foutput = LZ4IO_openDstFile(dir, output_filename, prefs, input_filename);
-        if (foutput==NULL) { fclose(finput); return 1; }
+        if (foutput==NULL) { LZ4IO_closeSrcFile(finput); return 1; }
         LZ4IO_setSparseMode(foutput, prefs);
     }
     assert(foutput != NULL);
@@ -3142,10 +3210,9 @@ int LZ4IO_decompressMultipleFilenames(
     for (i=0; i<ifntSize; i++) {
         unsigned long long processed = 0;
         size_t const ifnSize = strlen(inFileNamesTable[i]);
-        const char* const suffixPtr = inFileNamesTable[i] + ifnSize - suffixSize;
         int const dstShared = LZ4IO_isStdout(suffix) || LZ4IO_isDevNull(suffix);
         if (!dstShared) {
-            if (ifnSize <= suffixSize  || !UTIL_sameString(suffixPtr, suffix) ) {
+            if (ifnSize <= suffixSize || !UTIL_sameString(inFileNamesTable[i] + ifnSize - suffixSize, suffix)) {
                 DISPLAYLEVEL(1, "File extension doesn't match expected LZ4_EXTENSION (%4s); will not process file: %s\n", suffix, inFileNamesTable[i]);
                 skippedFiles++;
                 continue;
@@ -3477,7 +3544,7 @@ LZ4IO_getCompressedFileInfo(LZ4IO_cFileInfo_t* cfinfo, const char* input_filenam
         cfinfo->frameSummary = frameInfo;
         cfinfo->frameCount++;
     }  /* while (!feof(finput)) */
-    fclose(finput);
+    LZ4IO_closeSrcFile(finput);
     return result;
 }
 

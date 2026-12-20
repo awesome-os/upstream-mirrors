@@ -13,8 +13,7 @@
     GNU General Public License for more details.
 
     You should have received a copy of the GNU General Public License along
-    with this program; if not, write to the Free Software Foundation, Inc.,
-    51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
+    with this program; if not, see <https://www.gnu.org/licenses/>.
 */
 
 #ifndef UTIL_H_MODULE
@@ -739,6 +738,26 @@ UTIL_STATIC int UTIL_openDir(UTIL_dir_t* dir, const char* fileName, size_t rootL
 /* same as open(), remove(), UTIL_getFileStat(), UTIL_isDirectory() and UTIL_isLink(), @name being relative to @dir,
  * and existence of @name */
 #if PLATFORM_POSIX_VERSION >= 1
+UTIL_STATIC int UTIL_isInSubdir(const UTIL_dir_t* dir)
+{
+#if UTIL_HAS_OPENAT
+    return dir->prefix != 0;
+#else
+    (void)dir;
+    return 0;
+#endif
+}
+
+UTIL_STATIC int UTIL_lstatAt(const UTIL_dir_t* dir, const char* name, struct stat* statbuf)
+{
+#if UTIL_HAS_OPENAT
+    return fstatat(dir->fd, name + dir->prefix, statbuf, AT_SYMLINK_NOFOLLOW);
+#else
+    (void)dir;
+    return lstat(name, statbuf);
+#endif
+}
+
 UTIL_STATIC int UTIL_openAt(const UTIL_dir_t* dir, const char* name, int flags, int mode)
 {
 #if UTIL_HAS_OPENAT

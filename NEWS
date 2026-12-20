@@ -5,24 +5,39 @@ cli  : decompression keeps an existing output file when the source can't be open
 cli  : `lz4 - file` no longer consumes a line of piped input as the overwrite confirmation, by @immanuwell
 cli  : automatic nb of compression threads (default) leaves more cores to the rest of the system : 1 + 1/4 of them (was 1 + 1/8)
 cli  : `--no-frame-crc` no longer skips block checksums on decompression (`--no-crc` does)
-cli  : like `gzip`, a source which is a symbolic link is refused when writing a file, unless `-f` ; `-r` ignores symbolic links, even with `-f`
+cli  : like `gzip`, a source which is a symbolic link is refused when writing a file, unless `-f` ; `-r` ignores symbolic links and Windows junctions, even with `-f`
+cli  : safer file handling : `-r` accesses files via directory descriptors, output attributes are applied via file descriptor without copying setuid bits
+cli  : various fixes (exit status on many file failures, read/write error reporting, `--list`, `--rm`, `-r` on Windows, redirected `stdin`, benchmark)
+fix  : 32-bit decompression: stricter bounds checks on malformed input
+fix  : 32-bit compression: improved bounds checks in `lz4` and `lz4hc`
+fix  : `LZ4_saveDictHC()` handles prefixes of 2 GB or more
+fix  : `LZ4_compress_destSize()` rare edge case on truncated matches (since v1.11.0)
+fix  : `LZ4_attach_dictionary()` and `LZ4_attach_HC_dictionary()` replace previous stream history as documented
+fix  : `lz4file` bounds checks and persistent write error reporting
 fix  : in-place decompression: wrong margin since v1.11.0 due to larger stripes: recompile with the enlarged `LZ4_DECOMPRESS_INPLACE_MARGIN()`, reported by @arshsmith1
 fix  : `lz4 -l` started a thread per core at once, and could fail under a limit of processes, notably from standard input (since v1.10.0)
 fix  : multi-threaded `lz4 -d` could discard output decoded before an error, such as data following a frame (since v1.10.0), reported by @akashdeshmukh-git
 fix  : `LZ4F_decompress()` could corrupt linked blocks decoded into outputs smaller than a block, when an output starts right after the decoder's internal buffer (allocators without headers, like jemalloc), reported by @othmanekn
-perf : faster decompression with a dictionary (up to +38% on small blocks)
+perf : faster decompression with a dictionary (up to 2x on small blocks, up to +45% on linked-block frames)
+perf : faster streaming decompression of linked blocks (`LZ4F_decompress()`, `lz4file`, `lz4 -d`) : up to +24%
+perf : `LZ4F_decompress()` lazily allocates internal buffers and decodes directly when `contentSize` fits in `dst` : up to 12x faster on fresh contexts (up to +30% reused) and up to 8 MB less memory per context
+perf : `LZ4F_compressBegin()` lazily allocates `cctx` internal buffer : up to 4 MB less memory per context (up to 3x faster on fresh contexts with OS-backed allocations)
+perf : faster streaming compression of 64 KB linked blocks (`LZ4F_compressUpdate()`, `LZ4F_write()`) : +12-21% (and better ratio at level 2)
 perf : faster content checksums in gcc builds for x86-64 without SSE4.1, the default of most distributions (compression and decompression up to +133%)
 perf : faster `lz4 -d` and `lz4 -t` on frames with a content checksum (the default) : verified by a dedicated thread, up to +39% on silesia
-perf : faster `lz4 -d` and `lz4 -t` on multiple or small files (up to 5x on small files) : reuses decompression threads and buffers, single-threaded for small inputs
+perf : faster `lz4 -d` and `lz4 -t` on multiple, small, or concatenated frames (up to 5x) : reuses decompression threads and buffers, batches small concatenated frames, single-threaded for small inputs
 perf : lower latency of `lz4 -d` on slow inputs : the first block of a frame is decoded as it arrives (first byte at 1 Gb/s : 40 ms -> 3 ms)
 perf : faster multi-threaded compression with a content checksum (the default) : hashed by a dedicated thread, up to +40% at fast levels
 perf : multi-threaded compression with 64 KB and 256 KB blocks : jobs of 512 KB (was 1 MB) : inputs of 0.5 to 1 MB up to x1.9 faster, earlier output, half the memory (linked blocks : output changes)
 perf : faster compression of highly compressible data at fast levels with some gcc versions (gcc 11 : up to +16%)
 perf : faster compression at levels 3-10, notably without a dictionary (+2-13% on x86-64) and on program memory (zram, 4 KB pages, level 9 : up to +28% with a dictionary), by @mwilczy ; levels 9-10 output changes slightly
+perf : faster small-block HC compression (`LZ4_compress_HC()`, `LZ4_compress_HC_extStateHC()`, `LZ4F_compressFrame()`, level 2 dictionary) : +7-79% on 0.5-4 KB blocks and -124 KB RSS on fresh states
 api  : `LZ4F_setProgressiveDecoding()` (static) : `LZ4F_decompress()` outputs the first block of each frame as it arrives
 api  : `LZ4_decompress_incomplete()` (static) : decodes the beginning of a block, before the rest is available
 api  : `LZ4F_decompressOptions_t.skipChecksums` can skip only block checksums, or only the content checksum (`LZ4F_skipChecksums_t`)
 api  : `LZ4F_getFrameInfo()` invoked without input after the end of a frame provides the parameters of this frame
+api  : `LZ4F_decompress()` now requires `LZ4F_resetDecompressionContext()` after an error (returns `LZ4F_ERROR_decompressionState_needsReset`)
+api  : `LZ4F_ErrorEnum` (replaces `LZ4F_errorCodes`, typedef preserved) and `LZ4F_encodeError()` (static)
 api  : promoted to stable : `LZ4F_getBlockSize()`
 build: `LZ4_STATIC_LINKING_ONLY_DISABLE_MEMORY_ALLOCATION` (implied by `LZ4_FREESTANDING`) : functions which would allocate return `NULL` (with a compile-time warning) instead of being removed, `LZ4_USER_MEMORY_FUNCTIONS` can provide an allocator, and `lz4frame.c`, `lz4file.c` no longer call `malloc()`
 build: frame decoder in freestanding mode (`LZ4_FREESTANDING`), for environments such as the Linux kernel (see `lib/README.md`), requested by @paulmenzel
