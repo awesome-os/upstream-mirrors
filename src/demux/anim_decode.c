@@ -62,6 +62,13 @@ struct WebPAnimDecoder {
   int dirty_y;                      // curr_frame.
   int dirty_width;
   int dirty_height;
+  int dirty_start_frame;      // First frame contributing to the dirty region
+                              // (0 if curr_frame is clean).
+  int dirty_end_frame;        // Last frame contributing to the dirty region.
+  uint64_t dirty_frame_area;  // Sum of non-DISPOSE_BACKGROUND frame areas in
+                              // [dirty_start_frame, dirty_end_frame].
+  uint64_t dirty_end_dispose_area;  // Area of dirty_end_frame if it uses
+                                    // WEBP_MUX_DISPOSE_BACKGROUND (else 0).
 };
 
 static void DefaultDecoderOptions(WebPAnimDecoderOptions* const dec_options) {
@@ -224,6 +231,50 @@ static void MergeDirtyRect(WebPAnimDecoder* const dec, int x_offset,
   }
 }
 
+// Clear modified pixels in 'dec->curr_frame' to transparent.
+// Uses the dirty bounding box when it is no more expensive than walking the
+// contributing frames in the demuxer and clearing each remaining dirty
+// rectangle individually, so sparse frames across a large canvas do not trigger
+// a full-canvas clear on reset.
+static void ClearDirtyCanvas(WebPAnimDecoder* const dec) {
+  const uint32_t width = dec->info.canvas_width;
+  const uint64_t bbox_area = (uint64_t)dec->dirty_width * dec->dirty_height;
+  uint64_t num_dirty_frames;
+  if (dec->dirty_start_frame == 0 || bbox_area == 0) return;
+  // WebPDemuxGetFrame / WebPDemuxNextFrame are O(1) via the demuxer's frame
+  // index, so walking [dirty_start_frame, dirty_end_frame] is linear in count.
+  num_dirty_frames =
+      (uint64_t)(dec->dirty_end_frame - dec->dirty_start_frame) + 1;
+  if (dec->dirty_start_frame == dec->dirty_end_frame ||
+      bbox_area <= dec->dirty_frame_area + dec->dirty_end_dispose_area +
+                       num_dirty_frames) {
+    ZeroFillFrameRect(dec->curr_frame, width * NUM_CHANNELS, dec->dirty_x,
+                      dec->dirty_y, dec->dirty_width, dec->dirty_height);
+  } else {
+    WebPIterator dirty_iter;
+    int cleared = 0;
+    if (WebPDemuxGetFrame(dec->demux, dec->dirty_start_frame, &dirty_iter)) {
+      do {
+        if (dirty_iter.frame_num == dec->dirty_end_frame ||
+            dirty_iter.dispose_method != WEBP_MUX_DISPOSE_BACKGROUND) {
+          ZeroFillFrameRect(dec->curr_frame, width * NUM_CHANNELS,
+                            dirty_iter.x_offset, dirty_iter.y_offset,
+                            dirty_iter.width, dirty_iter.height);
+        }
+        if (dirty_iter.frame_num == dec->dirty_end_frame) {
+          cleared = 1;
+          break;
+        }
+      } while (WebPDemuxNextFrame(&dirty_iter));
+      WebPDemuxReleaseIterator(&dirty_iter);
+    }
+    if (!cleared) {
+      ZeroFillFrameRect(dec->curr_frame, width * NUM_CHANNELS, dec->dirty_x,
+                        dec->dirty_y, dec->dirty_width, dec->dirty_height);
+    }
+  }
+}
+
 // Returns true if the current frame is a key-frame.
 static int IsKeyFrame(const WebPIterator* const curr,
                       const WebPIterator* const prev,
@@ -383,15 +434,23 @@ int WebPAnimDecoderGetNext(WebPAnimDecoder* dec, uint8_t** buf_ptr,
   is_key_frame = IsKeyFrame(&iter, &dec->prev_iter,
                             dec->prev_frame_was_keyframe, width, height);
   if (is_key_frame) {
-    if (!IsFullFrame(iter.width, iter.height, width, height) &&
-        dec->dirty_width > 0 && dec->dirty_height > 0) {
-      ZeroFillFrameRect(dec->curr_frame, width * NUM_CHANNELS, dec->dirty_x,
-                        dec->dirty_y, dec->dirty_width, dec->dirty_height);
+    const uint64_t frame_area = (uint64_t)iter.width * iter.height;
+    if (!IsFullFrame(iter.width, iter.height, width, height)) {
+      ClearDirtyCanvas(dec);
     }
     dec->dirty_x = iter.x_offset;
     dec->dirty_y = iter.y_offset;
     dec->dirty_width = iter.width;
     dec->dirty_height = iter.height;
+    dec->dirty_start_frame = iter.frame_num;
+    dec->dirty_end_frame = iter.frame_num;
+    if (iter.dispose_method == WEBP_MUX_DISPOSE_BACKGROUND) {
+      dec->dirty_frame_area = 0;
+      dec->dirty_end_dispose_area = frame_area;
+    } else {
+      dec->dirty_frame_area = frame_area;
+      dec->dirty_end_dispose_area = 0;
+    }
   } else {
     if (dec->prev_iter.dispose_method == WEBP_MUX_DISPOSE_BACKGROUND) {
       ZeroFillFrameRect(dec->curr_frame, width * NUM_CHANNELS,
@@ -416,6 +475,19 @@ int WebPAnimDecoderGetNext(WebPAnimDecoder* dec, uint8_t** buf_ptr,
                          iter.width, iter.height);
     }
     MergeDirtyRect(dec, iter.x_offset, iter.y_offset, iter.width, iter.height);
+    if (iter.frame_num > dec->dirty_end_frame) {
+      const uint64_t frame_area = (uint64_t)iter.width * iter.height;
+      dec->dirty_end_frame = iter.frame_num;
+      if (iter.dispose_method == WEBP_MUX_DISPOSE_BACKGROUND) {
+        dec->dirty_end_dispose_area = frame_area;
+      } else {
+        const uint64_t canvas_area = (uint64_t)width * height;
+        dec->dirty_end_dispose_area = 0;
+        if (dec->dirty_frame_area < canvas_area) {
+          dec->dirty_frame_area += frame_area;
+        }
+      }
+    }
   }
 
   // Decode.

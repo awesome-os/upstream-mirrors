@@ -305,8 +305,10 @@ static int BuildPackedTable(HTreeGroup* const htree_group,
 }
 
 WEBP_NODISCARD static int ReadHuffmanCodeLengths(
-    VP8LDecoder* const dec, const int* const code_length_code_lengths,
-    int num_symbols, int* const code_lengths) {
+    VP8LDecoder* const dec,
+    const int* const WEBP_COUNTED_BY(NUM_CODE_LENGTH_CODES)
+        code_length_code_lengths,
+    int num_symbols, int* const WEBP_COUNTED_BY(num_symbols) code_lengths) {
   int ok = 0;
   VP8StatusCode status = VP8_STATUS_BITSTREAM_ERROR;
   VP8LBitReader* const br = &dec->br;
@@ -315,17 +317,13 @@ WEBP_NODISCARD static int ReadHuffmanCodeLengths(
   int max_symbol;
   int prev_code_len = DEFAULT_CODE_LENGTH;
   HuffmanTables tables;
-  const int* WEBP_BIDI_INDEXABLE const bounded_code_lengths =
-      WEBP_UNSAFE_FORGE_BIDI_INDEXABLE(
-          const int*, code_length_code_lengths,
-          NUM_CODE_LENGTH_CODES * sizeof(*code_length_code_lengths));
 
   if (!VP8LHuffmanTablesAllocate(1 << LENGTHS_TABLE_BITS, &tables)) {
     status = VP8_STATUS_OUT_OF_MEMORY;
     goto End;
   }
   size = VP8LBuildHuffmanTable(&tables, LENGTHS_TABLE_BITS,
-                               bounded_code_lengths, NUM_CODE_LENGTH_CODES);
+                               code_length_code_lengths, NUM_CODE_LENGTH_CODES);
   if (size < 0) status = VP8_STATUS_OUT_OF_MEMORY;
   if (size <= 0) goto End;
 
@@ -376,17 +374,22 @@ End:
 }
 
 // 'code_lengths' is pre-allocated temporary buffer, used for creating Huffman
-// tree.
-WEBP_NODISCARD static int ReadHuffmanCode(int alphabet_size,
-                                          VP8LDecoder* const dec,
-                                          int* const code_lengths,
-                                          HuffmanTables* const table) {
+// tree. It holds 'code_lengths_size' elements, which must be at least
+// 'alphabet_size' and at least NUM_LITERAL_CODES (simple codes can store a
+// symbol up to 255 even for a smaller alphabet).
+WEBP_NODISCARD static int ReadHuffmanCode(
+    int alphabet_size, VP8LDecoder* const dec,
+    int* const WEBP_COUNTED_BY(code_lengths_size) code_lengths,
+    int code_lengths_size, HuffmanTables* const table) {
   int ok = 0;
   int size = 0;
   VP8LBitReader* const br = &dec->br;
   const int simple_code = VP8LReadBits(br, 1);
 
-  WEBP_UNSAFE_MEMSET(code_lengths, 0, alphabet_size * sizeof(*code_lengths));
+  assert(alphabet_size <= code_lengths_size);
+  assert(code_lengths_size >= NUM_LITERAL_CODES);
+  (void)code_lengths_size;  // Only used by asserts and -fbounds-safety.
+  memset(code_lengths, 0, alphabet_size * sizeof(*code_lengths));
 
   if (simple_code) {  // Read symbols, codes & code lengths directly.
     const int num_symbols = VP8LReadBits(br, 1) + 1;
@@ -416,11 +419,8 @@ WEBP_NODISCARD static int ReadHuffmanCode(int alphabet_size,
 
   ok = ok && !br->eos;
   if (ok) {
-    const int* WEBP_BIDI_INDEXABLE const bounded_code_lengths =
-        WEBP_UNSAFE_FORGE_BIDI_INDEXABLE(const int*, code_lengths,
-                                         alphabet_size * sizeof(int));
-    size = VP8LBuildHuffmanTable(table, HUFFMAN_TABLE_BITS,
-                                 bounded_code_lengths, alphabet_size);
+    size = VP8LBuildHuffmanTable(table, HUFFMAN_TABLE_BITS, code_lengths,
+                                 alphabet_size);
   }
   if (!ok || size <= 0) {
     return VP8LSetError(dec, (size < 0) ? VP8_STATUS_OUT_OF_MEMORY
@@ -440,7 +440,7 @@ WEBP_NODISCARD static int ReadHuffmanCodes(VP8LDecoder* const dec, int xsize,
   HuffmanTables* huffman_tables = &hdr->huffman_tables;
   int num_htree_groups = 1;
   int num_htree_groups_max = 1;
-  int* mapping = NULL;
+  int* WEBP_BIDI_INDEXABLE mapping = NULL;
   int ok = 0;
 
   // Check the table has been 0 initialized (through InitMetadata).
@@ -484,8 +484,7 @@ WEBP_NODISCARD static int ReadHuffmanCodes(VP8LDecoder* const dec, int xsize,
       }
       // -1 means a value is unmapped, and therefore unused in the Huffman
       // image.
-      WEBP_UNSAFE_MEMSET(mapping, 0xff,
-                         num_htree_groups_max * sizeof(*mapping));
+      memset(mapping, 0xff, num_htree_groups_max * sizeof(*mapping));
       for (num_htree_groups = 0, i = 0; i < huffman_pixs; ++i) {
         // Get the current mapping for the group and remap the Huffman image.
         int* const mapped_group = &mapping[huffman_image[i]];
@@ -526,16 +525,16 @@ Error:
   return ok;
 }
 
-int ReadHuffmanCodesHelper(int color_cache_bits, int num_htree_groups,
-                           int num_htree_groups_max, const int* const mapping,
-                           VP8LDecoder* const dec,
-                           HuffmanTables* const huffman_tables,
-                           HTreeGroup** const htree_groups) {
+int ReadHuffmanCodesHelper(
+    int color_cache_bits, int num_htree_groups, int num_htree_groups_max,
+    const int* const WEBP_COUNTED_BY_OR_NULL(num_htree_groups_max) mapping,
+    VP8LDecoder* const dec, HuffmanTables* const huffman_tables,
+    HTreeGroup** const htree_groups) {
   int i, j, ok = 0;
   const int max_alphabet_size =
       kAlphabetSize[0] + ((color_cache_bits > 0) ? 1 << color_cache_bits : 0);
   const int table_size = kTableSize[color_cache_bits];
-  int* code_lengths = NULL;
+  int* WEBP_BIDI_INDEXABLE code_lengths = NULL;
   int total_huffman_table_size;
 
   *htree_groups = NULL;
@@ -581,7 +580,8 @@ int ReadHuffmanCodesHelper(int color_cache_bits, int num_htree_groups,
           alphabet_size += (1 << color_cache_bits);
         }
         // Passing in NULL so that nothing gets filled.
-        if (!ReadHuffmanCode(alphabet_size, dec, code_lengths, NULL)) {
+        if (!ReadHuffmanCode(alphabet_size, dec, code_lengths,
+                             max_alphabet_size, NULL)) {
           goto Error;
         }
       }
@@ -598,8 +598,8 @@ int ReadHuffmanCodesHelper(int color_cache_bits, int num_htree_groups,
         if (j == 0 && color_cache_bits > 0) {
           alphabet_size += (1 << color_cache_bits);
         }
-        size =
-            ReadHuffmanCode(alphabet_size, dec, code_lengths, huffman_tables);
+        size = ReadHuffmanCode(alphabet_size, dec, code_lengths,
+                               max_alphabet_size, huffman_tables);
         htrees[j] = huffman_tables->curr_segment->curr_table;
         if (size == 0) {
           goto Error;
@@ -1098,11 +1098,14 @@ static int Is8bOptimizable(const VP8LMetadata* const hdr) {
 }
 
 static void AlphaApplyFilter(ALPHDecoder* const alph_dec, int first_row,
-                             int last_row, uint8_t* out, int stride) {
+                             int last_row, uint8_t* WEBP_BIDI_INDEXABLE out,
+                             int stride) {
   if (alph_dec->filter != WEBP_FILTER_NONE) {
     int y;
-    const uint8_t* prev_line = alph_dec->prev_line;
+    const uint8_t* WEBP_BIDI_INDEXABLE prev_line = alph_dec->prev_line;
     assert(WebPUnfilters[alph_dec->filter] != NULL);
+    // 'out' was checked by the caller before the rows were written.
+    if (prev_line != NULL) ALPHCheckBufferBounds(prev_line, stride);
     for (y = first_row; y < last_row; ++y) {
       WebPUnfilters[alph_dec->filter](prev_line, out, out, stride);
       prev_line = out;
@@ -1124,13 +1127,14 @@ static void ExtractPalettedAlphaRows(VP8LDecoder* const dec, int last_row) {
   if (last_row > first_row) {
     // Special method for paletted alpha data. We only process the cropped area.
     const int width = dec->io->width;
-    uint8_t* const out =
+    uint8_t* WEBP_BIDI_INDEXABLE const out =
         alph_dec->output + GetAlphaWindowRowOffset(alph_dec, first_row);
     const uint8_t* const in =
         (uint8_t*)dec->pixels + GetWindowRowOffset(dec, first_row);
     VP8LTransform* const transform = &dec->transforms[0];
     assert(dec->next_transform == 1);
     assert(transform->type == COLOR_INDEXING_TRANSFORM);
+    ALPHCheckBufferBounds(out, (size_t)(last_row - first_row) * width);
     VP8LColorIndexInverseTransformAlpha(transform, first_row, last_row, in,
                                         out);
     AlphaApplyFilter(alph_dec, first_row, last_row, out, width);
@@ -1345,14 +1349,14 @@ static ptrdiff_t ShiftWindow(VP8LDecoder* const dec, void* const data,
 // decode pointers if 'src' has reached 'window_limit'.
 static void ShiftWindow8b(VP8LDecoder* const dec, uint8_t* const data,
                           ptrdiff_t window_limit, uint8_t** const src,
-                          const uint8_t** const src_end,
-                          const uint8_t** const src_last) {
+                          ptrdiff_t* const src_end_offset,
+                          ptrdiff_t* const src_last_offset) {
   const ptrdiff_t shift_pixels =
       ShiftWindow(dec, data, *src - data, window_limit, sizeof(*data));
   if (shift_pixels > 0) {
     *src -= shift_pixels;
-    *src_end -= shift_pixels;
-    *src_last -= shift_pixels;
+    *src_end_offset -= shift_pixels;
+    *src_last_offset -= shift_pixels;
   }
 }
 
@@ -1361,8 +1365,8 @@ static void ShiftWindow8b(VP8LDecoder* const dec, uint8_t* const data,
 static void ShiftWindow32b(VP8LDecoder* const dec, uint32_t* const data,
                            ptrdiff_t window_limit, uint32_t** const src,
                            uint32_t** const last_cached,
-                           uint32_t** const src_end,
-                           uint32_t** const src_last) {
+                           ptrdiff_t* const src_end_offset,
+                           ptrdiff_t* const src_last_offset) {
   ptrdiff_t shift_pixels;
   if (window_limit <= 0 || *src - data < window_limit) return;
   if (dec->hdr.color_cache_size > 0) {
@@ -1374,8 +1378,8 @@ static void ShiftWindow32b(VP8LDecoder* const dec, uint32_t* const data,
   if (shift_pixels > 0) {
     *src -= shift_pixels;
     if (dec->hdr.color_cache_size > 0) *last_cached -= shift_pixels;
-    *src_end -= shift_pixels;
-    *src_last -= shift_pixels;
+    *src_end_offset -= shift_pixels;
+    *src_last_offset -= shift_pixels;
   }
 }
 
@@ -1389,26 +1393,27 @@ WEBP_NODISCARD static int DecodeAlphaData(VP8LDecoder* const dec,
   VP8LMetadata* const hdr = &dec->hdr;
   const ptrdiff_t window_limit =
       GetWindowLimit(dec, height, /*has_process_func=*/1);
-  uint8_t* src = data + dec->last_pixel - GetWindowOffset(dec);
-  // End of data.
-  const uint8_t* src_end = data + GetWindowRowOffset(dec, height);
-  // Last pixel to decode.
-  const uint8_t* src_last = data + GetWindowRowOffset(dec, last_row);
+  uint8_t* src = data + (dec->last_pixel - GetWindowOffset(dec));
+  // Offsets relative to 'data' (kept as offsets so sliding-window decoding
+  // never forms out-of-bounds pointers past 'data').
+  ptrdiff_t src_end_offset = GetWindowRowOffset(dec, height);
+  ptrdiff_t src_last_offset = GetWindowRowOffset(dec, last_row);
   const int len_code_limit = NUM_LITERAL_CODES + NUM_LENGTH_CODES;
   const int mask = hdr->huffman_mask;
-  assert(src <= src_end);
+  assert(src - data <= src_end_offset);
   assert(last_row <= height);
   assert(Is8bOptimizable(hdr));
 
-  while (!br->eos && src < src_last) {
+  while (!br->eos && src - data < src_last_offset) {
     uint32_t block_size;
     const HTreeGroup* const htree_group =
         GetHtreeGroupForPos(hdr, col, row, width, &block_size);
     // Beginning of a block or inside a block if we reached it through a
     // backward reference.
     const uint8_t* const block_start = src;
-    const uint8_t* const block_end =
-        (mask == ~0 && window_limit == 0) ? src_last : src + block_size;
+    const uint8_t* const block_end = (mask == ~0 && window_limit == 0)
+                                         ? data + src_last_offset
+                                         : src + block_size;
     for (; !br->eos && src < block_end;) {
       int code;
       VP8LFillBitWindow(br);
@@ -1421,10 +1426,11 @@ WEBP_NODISCARD static int DecodeAlphaData(VP8LDecoder* const dec,
         const int length_sym = code - NUM_LITERAL_CODES;
         const int length = GetCopyLength(length_sym, br);
         const int dist_symbol = ReadSymbol(htree_group->htrees[DIST], br);
+        const ptrdiff_t pos = src - data;
         dist_code = GetCopyDistance(dist_symbol, br);
         dist = PlaneCodeToDistance(width, dist_code);
-        if (src - data >= (ptrdiff_t)dist &&
-            src_end - src >= (ptrdiff_t)length) {
+        if (pos >= (ptrdiff_t)dist &&
+            src_end_offset - pos >= (ptrdiff_t)length) {
           CopyBlock8b(src, dist, length);
         } else {
           ok = 0;
@@ -1445,7 +1451,8 @@ WEBP_NODISCARD static int DecodeAlphaData(VP8LDecoder* const dec,
           (row % NUM_ARGB_CACHE_ROWS == 0 ||
            (window_limit > 0 && src - data >= window_limit))) {
         ExtractPalettedAlphaRows(dec, row);
-        ShiftWindow8b(dec, data, window_limit, &src, &src_end, &src_last);
+        ShiftWindow8b(dec, data, window_limit, &src, &src_end_offset,
+                      &src_last_offset);
       }
     }
   }
@@ -1539,11 +1546,14 @@ WEBP_NODISCARD static int DecodeImageData(VP8LDecoder* WEBP_RESTRICT const dec,
   VP8LMetadata* const hdr = &dec->hdr;
   const ptrdiff_t window_limit =
       GetWindowLimit(dec, height, process_func != NULL);
-  uint32_t* src = data + dec->last_pixel - GetWindowOffset(dec);
+  uint32_t* src = data + (dec->last_pixel - GetWindowOffset(dec));
   uint32_t* last_cached = src;
   const uint32_t* row_start = data + GetWindowRowOffset(dec, row);
-  uint32_t* src_end = data + GetWindowRowOffset(dec, height);
-  uint32_t* src_last = data + GetWindowRowOffset(dec, last_row);
+  // Offsets relative to 'data' (kept as offsets so sliding-window decoding
+  // never forms out-of-bounds pointers past 'data').
+  ptrdiff_t src_end_offset = GetWindowRowOffset(dec, height);
+  ptrdiff_t src_last_offset = GetWindowRowOffset(dec, last_row);
+  ptrdiff_t final_offset;
   const int len_code_limit = NUM_LITERAL_CODES + NUM_LENGTH_CODES;
   const int color_cache_limit = len_code_limit + hdr->color_cache_size;
   int next_sync_row = dec->incremental ? row : 1 << 24;
@@ -1551,21 +1561,21 @@ WEBP_NODISCARD static int DecodeImageData(VP8LDecoder* WEBP_RESTRICT const dec,
       (hdr->color_cache_size > 0) ? &hdr->color_cache : NULL;
   const int mask = hdr->huffman_mask;
   assert(dec->last_row < last_row);
-  assert(src_last <= src_end);
+  assert(src_last_offset <= src_end_offset);
 
-  if (src < src_last && dec->incremental) {
+  if (src - data < src_last_offset && dec->incremental) {
     SaveState(dec, GetAbsoluteOffset(dec, src - data), &last_cached, src);
     next_sync_row = row + SYNC_EVERY_N_ROWS;
   }
 
-  while (!br->eos && src < src_last) {
+  while (!br->eos && src - data < src_last_offset) {
     const int col = (int)(src - row_start);
     uint32_t block_size;
     const HTreeGroup* const htree_group =
         GetHtreeGroupForPos(hdr, col, row, width, &block_size);
     const uint32_t* const block_end =
         (mask == ~0 && window_limit == 0 && !dec->incremental)
-            ? src_last
+            ? data + src_last_offset
             : src + block_size;
     if (htree_group->is_trivial_code) {
       const uint32_t literal_arb = htree_group->literal_arb;
@@ -1626,12 +1636,13 @@ WEBP_NODISCARD static int DecodeImageData(VP8LDecoder* WEBP_RESTRICT const dec,
           const int length_sym = code - NUM_LITERAL_CODES;
           const int length = GetCopyLength(length_sym, br);
           const int dist_symbol = ReadSymbol(htree_group->htrees[DIST], br);
+          const ptrdiff_t pos = src - data;
           dist_code = GetCopyDistance(dist_symbol, br);
           dist = PlaneCodeToDistance(width, dist_code);
 
           if (VP8LIsEndOfStream(br)) goto EndOfLoop;
-          if (src - data < (ptrdiff_t)dist ||
-              src_end - src < (ptrdiff_t)length) {
+          if (pos < (ptrdiff_t)dist ||
+              src_end_offset - pos < (ptrdiff_t)length) {
             goto Error;
           } else {
             CopyBlock32b(src, dist, length);
@@ -1659,15 +1670,15 @@ WEBP_NODISCARD static int DecodeImageData(VP8LDecoder* WEBP_RESTRICT const dec,
       } while (src - row_start >= width);
       // Because of the check done above (before 'src' was incremented by
       // 'length'), the following holds true.
-      assert(src <= src_end);
+      assert(src - data <= src_end_offset);
       if (row >= next_sync_row ||
           (dec->incremental && dec->saved_last_pixel < dec->last_row * width)) {
         SaveState(dec, GetAbsoluteOffset(dec, src - data), &last_cached, src);
         next_sync_row = row + SYNC_EVERY_N_ROWS;
       }
       if (window_limit > 0) {
-        ShiftWindow32b(dec, data, window_limit, &src, &last_cached, &src_end,
-                       &src_last);
+        ShiftWindow32b(dec, data, window_limit, &src, &last_cached,
+                       &src_end_offset, &src_last_offset);
         row_start = data + GetWindowRowOffset(dec, row);
       }
     }
@@ -1675,30 +1686,34 @@ WEBP_NODISCARD static int DecodeImageData(VP8LDecoder* WEBP_RESTRICT const dec,
 EndOfLoop:
 
   br->eos = VP8LIsEndOfStream(br);
+  final_offset = src - data;
   // In incremental decoding:
-  // br->eos && src < src_last: if 'br' reached the end of the buffer and
-  // 'src_last' has not been reached yet, there is not enough data. 'dec' has to
-  // be reset until there is more data.
-  // !br->eos && src < src_last: this cannot happen as either the buffer is
-  // fully read, either enough has been read to reach 'src_last'.
-  // src >= src_last: 'src_last' is reached, all is fine. 'src' can actually go
-  // beyond 'src_last' in case the image is cropped and an LZ77 goes further.
-  // The buffer might have been enough or there is some left. 'br->eos' does
-  // not matter.
-  assert(!dec->incremental || (br->eos && src < src_last) || src >= src_last);
-  if (dec->incremental && br->eos && src < src_last) {
+  // br->eos && final_offset < src_last_offset: if 'br' reached the end of the
+  // buffer and 'src_last_offset' has not been reached yet, there is not enough
+  // data. 'dec' has to be reset until there is more data.
+  // !br->eos && final_offset < src_last_offset: this cannot happen as either
+  // the buffer is fully read, or enough has been read to reach
+  // 'src_last_offset'.
+  // final_offset >= src_last_offset: 'src_last_offset' is reached, all is fine.
+  // 'src' can actually go beyond 'src_last_offset' in case the image is cropped
+  // and an LZ77 goes further. The buffer might have been enough or there is
+  // some left. 'br->eos' does not matter.
+  assert(!dec->incremental || (br->eos && final_offset < src_last_offset) ||
+         final_offset >= src_last_offset);
+  if (dec->incremental && br->eos && final_offset < src_last_offset) {
     RestoreState(dec);
-  } else if ((dec->incremental && src >= src_last) || !br->eos) {
+  } else if ((dec->incremental && final_offset >= src_last_offset) ||
+             !br->eos) {
     // Process the remaining rows corresponding to last row-block.
     if (process_func != NULL) {
       process_func(dec, row > last_row ? last_row : row,
                    /*wait_for_biggest_batch=*/0);
     }
     dec->status = VP8_STATUS_OK;
-    dec->last_pixel = GetAbsoluteOffset(dec, src - data);
-    // If src_end was not reached, the function might be called again (e.g. for
-    // incremental or alpha decoding).
-    if (src < src_end && color_cache != NULL) {
+    dec->last_pixel = GetAbsoluteOffset(dec, final_offset);
+    // If src_end_offset was not reached, the function might be called again
+    // (e.g. for incremental or alpha decoding).
+    if (final_offset < src_end_offset && color_cache != NULL) {
       VP8LColorCacheInsert(color_cache, last_cached, src);
     }
   } else {
@@ -2046,14 +2061,15 @@ static void ExtractAlphaRows(VP8LDecoder* const dec, int last_row,
         (num_rows > NUM_ARGB_CACHE_ROWS) ? NUM_ARGB_CACHE_ROWS : num_rows;
     // Extract alpha (which is stored in the green plane).
     ALPHDecoder* const alph_dec = (ALPHDecoder*)dec->io->opaque;
-    uint8_t* const output = alph_dec->output;
+    uint8_t* WEBP_BIDI_INDEXABLE const output = alph_dec->output;
     const int width = dec->io->width;  // the final width (!= dec->width)
     const int cache_pixs = width * num_rows_to_process;
-    uint8_t* dst;
+    uint8_t* WEBP_BIDI_INDEXABLE dst;
     const uint32_t* const src = dec->argb_cache;
     WebPShiftAlphaWindow(alph_dec, cur_row, cur_row + num_rows_to_process);
     dst = output + GetAlphaWindowRowOffset(alph_dec, cur_row);
     ApplyInverseTransforms(dec, cur_row, num_rows_to_process, in);
+    ALPHCheckBufferBounds(dst, (size_t)cache_pixs);
     WebPExtractGreen(src, dst, cache_pixs);
     AlphaApplyFilter(alph_dec, cur_row, cur_row + num_rows_to_process, dst,
                      width);

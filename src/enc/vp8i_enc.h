@@ -495,11 +495,9 @@ int VP8FilterStrengthFromDelta(int sharpness, int delta);
 
 // misc utils for picture_*.c:
 
-#ifdef PTRDIFF_MAX
-#define WEBP_PTRDIFF_MAX PTRDIFF_MAX
-#else
-#define WEBP_PTRDIFF_MAX ((ptrdiff_t)(~(size_t)0 >> 1))
-#endif
+// Default no-op writer used when picture->writer is NULL.
+int WebPDummyWriter(const uint8_t* data, size_t data_size,
+                    const WebPPicture* const picture);
 
 // Returns true if 'picture' is non-NULL and dimensions/colorspace are within
 // their valid ranges. If returning false, the 'error_code' in 'picture' is

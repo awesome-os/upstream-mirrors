@@ -25,8 +25,8 @@
 // WebPPicture
 //------------------------------------------------------------------------------
 
-static int DummyWriter(const uint8_t* data, size_t data_size,
-                       const WebPPicture* const picture) {
+int WebPDummyWriter(const uint8_t* data, size_t data_size,
+                    const WebPPicture* const picture) {
   // The following are to prevent 'unused variable' error message.
   (void)data;
   (void)data_size;
@@ -40,50 +40,13 @@ int WebPPictureInitInternal(WebPPicture* picture, int version) {
   }
   if (picture != NULL) {
     memset(picture, 0, sizeof(*picture));
-    picture->writer = DummyWriter;
+    picture->writer = WebPDummyWriter;
     WebPEncodingSetError(picture, VP8_ENC_OK);
   }
   return 1;
 }
 
 //------------------------------------------------------------------------------
-
-#ifndef UINTPTR_MAX
-#define UINTPTR_MAX ((uintptr_t)-1)
-#endif
-
-// Returns 1 if 'ptr' is NULL, or if its stride and memory bounds are valid for
-// a plane of size width x height with 'step' bytes per pixel, 0 otherwise.
-static int CheckMemoryBounds(const void* ptr, int stride, int step, int width,
-                             int height) {
-  uint64_t abs_stride, row_span, width_bytes, total_bytes;
-  uintptr_t addr;
-
-  if (ptr == NULL) return 1;
-  if (width <= 0 || height <= 0 || step <= 0) return 0;
-  if (stride > INT_MAX / step || stride < -INT_MAX / step) return 0;
-  stride *= step;
-  if (!CheckStride(stride, step, width)) return 0;
-
-  abs_stride = (stride < 0) ? (uint64_t)-(int64_t)stride : (uint64_t)stride;
-  row_span = (uint64_t)(height - 1) * abs_stride;
-  width_bytes = (uint64_t)width * (uint64_t)step;
-
-  // Check that the total plane size fits in addressable limits
-  // (WEBP_PTRDIFF_MAX).
-  if (row_span > (uint64_t)WEBP_PTRDIFF_MAX - width_bytes) return 0;
-
-  total_bytes = row_span + width_bytes;
-  addr = (uintptr_t)ptr;
-
-  if (stride >= 0) {
-    if (addr > (uintptr_t)UINTPTR_MAX - (uintptr_t)total_bytes) return 0;
-  } else {
-    if (addr < (uintptr_t)row_span) return 0;
-    if (addr > (uintptr_t)UINTPTR_MAX - (uintptr_t)width_bytes) return 0;
-  }
-  return 1;
-}
 
 int WebPValidatePicture(const WebPPicture* const picture) {
   if (picture == NULL) return 0;
@@ -267,22 +230,35 @@ void WebPPictureFree(WebPPicture* picture) {
 // WebPMemoryWriter: Write-to-memory
 
 void WebPMemoryWriterInit(WebPMemoryWriter* writer) {
-  writer->mem = NULL;
-  writer->size = 0;
-  writer->max_size = 0;
+  if (writer != NULL) {
+    writer->mem = NULL;
+    writer->size = 0;
+    writer->max_size = 0;
+  }
 }
 
 int WebPMemoryWrite(const uint8_t* data, size_t data_size,
                     const WebPPicture* picture) {
-  WebPMemoryWriter* const w = (WebPMemoryWriter*)picture->custom_ptr;
+  WebPMemoryWriter* w;
   uint64_t next_size;
+  if (picture == NULL) return 0;
+  if (data_size > 0 && data == NULL) return 0;
+  w = (WebPMemoryWriter*)picture->custom_ptr;
   if (w == NULL) {
     return 1;
+  }
+  if (w->size > w->max_size ||
+      (w->mem == NULL && (w->size > 0 || w->max_size > 0))) {
+    return 0;
+  }
+  if (data_size > WEBP_SIZE_MAX - w->size) {
+    return 0;
   }
   next_size = (uint64_t)w->size + data_size;
   if (next_size > w->max_size) {
     uint8_t* new_mem;
-    uint64_t next_max_size = 2ULL * w->max_size;
+    uint64_t next_max_size =
+        (w->max_size <= WEBP_SIZE_MAX / 2) ? 2ULL * w->max_size : next_size;
     if (next_max_size < next_size) next_max_size = next_size;
     if (next_max_size < 8192ULL) next_max_size = 8192ULL;
     new_mem = (uint8_t*)WebPSafeMalloc(next_max_size, 1);
