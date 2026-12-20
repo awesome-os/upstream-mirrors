@@ -683,26 +683,6 @@ added:
 Returns `BrowserWindow | null` - The window that owns the given `webContents`
 or `null` if the contents are not owned by a window.
 
-#### `BrowserWindow.fromBrowserView(browserView)` _Deprecated_
-
-<!--
-```YAML history
-added:
-  - pr-url: https://github.com/electron/electron/pull/11224
-deprecated:
-  - pr-url: https://github.com/electron/electron/pull/35658
-    breaking-changes-header: deprecated-browserview
-```
--->
-
-* `browserView` [BrowserView](browser-view.md)
-
-> [!NOTE]
-> The `BrowserView` class is deprecated, and replaced by the new
-> [`WebContentsView`](web-contents-view.md) class.
-
-Returns `BrowserWindow | null` - The window that owns the given `browserView`. If the given view is not attached to any window, returns `null`.
-
 #### `BrowserWindow.fromId(id)`
 
 * `id` Integer
@@ -1304,6 +1284,8 @@ added:
 
 Resizes and moves the window to the supplied bounds. Any properties that are not supplied will default to their current values.
 
+The window's outer width and height, frame included, are clamped to the maximum supported window size and a `WindowSizeClamped` warning is emitted, because larger windows crash Chromium's GPU compositor. The limit is 16384 physical pixels divided by the highest scale factor the window can render at, minus 128 for shadows (16256 at 1x, 8064 at 2x).
+
 On Wayland (Linux), has the same limitations as `setSize` and `setPosition`.
 
 ```js
@@ -1372,6 +1354,8 @@ added:
 Resizes and moves the window's client area (e.g. the web page) to
 the supplied bounds.
 
+The window's outer width and height, frame included, are clamped to the maximum supported window size and a `WindowSizeClamped` warning is emitted, because larger windows crash Chromium's GPU compositor. The limit is 16384 physical pixels divided by the highest scale factor the window can render at, minus 128 for shadows (16256 at 1x, 8064 at 2x).
+
 On Wayland (Linux), has the same limitations as `setContentSize` and `setPosition`.
 
 #### `win.getContentBounds()`
@@ -1431,6 +1415,8 @@ Returns `boolean` - whether the window is enabled.
 
 Resizes the window to `width` and `height`. If `width` or `height` are below any set minimum size constraints the window will snap to its minimum size.
 
+The window's outer width and height, frame included, are clamped to the maximum supported window size and a `WindowSizeClamped` warning is emitted, because larger windows crash Chromium's GPU compositor. The limit is 16384 physical pixels divided by the highest scale factor the window can render at, minus 128 for shadows (16256 at 1x, 8064 at 2x).
+
 On Wayland (Linux), may not work as some window managers restrict programmatic window resizing.
 
 #### `win.getSize()`
@@ -1452,6 +1438,8 @@ added:
 
 Resizes the window's client area (e.g. the web page) to `width` and `height`.
 
+The window's outer width and height, frame included, are clamped to the maximum supported window size and a `WindowSizeClamped` warning is emitted, because larger windows crash Chromium's GPU compositor. The limit is 16384 physical pixels divided by the highest scale factor the window can render at, minus 128 for shadows (16256 at 1x, 8064 at 2x).
+
 On Wayland (Linux), may not work as some window managers restrict programmatic window resizing.
 
 #### `win.getContentSize()`
@@ -1472,6 +1460,8 @@ Returns `Integer[]` - Contains the window's client area's width and height.
 
 Sets the minimum size of window to `width` and `height`.
 
+Width and height larger than the maximum supported window size are clamped to it, as with [`win.setSize`](#winsetsizewidth-height-animate).
+
 #### `win.getMinimumSize()`
 
 Returns `Integer[]` - Contains the window's minimum width and height.
@@ -1482,6 +1472,8 @@ Returns `Integer[]` - Contains the window's minimum width and height.
 * `height` Integer
 
 Sets the maximum size of window to `width` and `height`.
+
+The window's outer width and height, frame included, are clamped to the maximum supported window size and a `WindowSizeClamped` warning is emitted, because larger windows crash Chromium's GPU compositor. The limit is 16384 physical pixels divided by the highest scale factor the window can render at, minus 128 for shadows (16256 at 1x, 8064 at 2x).
 
 #### `win.getMaximumSize()`
 
@@ -2836,123 +2828,6 @@ machine has a touch bar.
 > [!NOTE]
 > The TouchBar API is currently experimental and may change or be
 > removed in future Electron releases.
-
-#### `win.setBrowserView(browserView)` _Deprecated_
-
-<!--
-```YAML history
-added:
-  - pr-url: https://github.com/electron/electron/pull/9166
-deprecated:
-  - pr-url: https://github.com/electron/electron/pull/35658
-    breaking-changes-header: deprecated-browserview
-```
--->
-
-* `browserView` [BrowserView](browser-view.md) | null - Attach `browserView` to `win`.
-If there are other `BrowserView`s attached, they will be removed from
-this window.
-
-> [!WARNING]
-> The `BrowserView` class is deprecated, and replaced by the new
-> [`WebContentsView`](web-contents-view.md) class.
-
-#### `win.getBrowserView()` _Deprecated_
-
-<!--
-```YAML history
-added:
-  - pr-url: https://github.com/electron/electron/pull/9166
-deprecated:
-  - pr-url: https://github.com/electron/electron/pull/35658
-    breaking-changes-header: deprecated-browserview
-```
--->
-
-Returns `BrowserView | null` - The `BrowserView` attached to `win`. Returns `null`
-if one is not attached. Throws an error if multiple `BrowserView`s are attached.
-
-> [!WARNING]
-> The `BrowserView` class is deprecated, and replaced by the new
-> [`WebContentsView`](web-contents-view.md) class.
-
-#### `win.addBrowserView(browserView)` _Deprecated_
-
-<!--
-```YAML history
-added:
-  - pr-url: https://github.com/electron/electron/pull/16148
-deprecated:
-  - pr-url: https://github.com/electron/electron/pull/35658
-    breaking-changes-header: deprecated-browserview
-```
--->
-
-* `browserView` [BrowserView](browser-view.md)
-
-Replacement API for setBrowserView supporting work with multi browser views.
-
-> [!WARNING]
-> The `BrowserView` class is deprecated, and replaced by the new
-> [`WebContentsView`](web-contents-view.md) class.
-
-#### `win.removeBrowserView(browserView)` _Deprecated_
-
-<!--
-```YAML history
-added:
-  - pr-url: https://github.com/electron/electron/pull/16148
-deprecated:
-  - pr-url: https://github.com/electron/electron/pull/35658
-    breaking-changes-header: deprecated-browserview
-```
--->
-
-* `browserView` [BrowserView](browser-view.md)
-
-> [!WARNING]
-> The `BrowserView` class is deprecated, and replaced by the new
-> [`WebContentsView`](web-contents-view.md) class.
-
-#### `win.setTopBrowserView(browserView)` _Deprecated_
-
-<!--
-```YAML history
-added:
-  - pr-url: https://github.com/electron/electron/pull/27007
-deprecated:
-  - pr-url: https://github.com/electron/electron/pull/35658
-    breaking-changes-header: deprecated-browserview
-```
--->
-
-* `browserView` [BrowserView](browser-view.md)
-
-Raises `browserView` above other `BrowserView`s attached to `win`.
-Throws an error if `browserView` is not attached to `win`.
-
-> [!WARNING]
-> The `BrowserView` class is deprecated, and replaced by the new
-> [`WebContentsView`](web-contents-view.md) class.
-
-#### `win.getBrowserViews()` _Deprecated_
-
-<!--
-```YAML history
-added:
-  - pr-url: https://github.com/electron/electron/pull/16148
-deprecated:
-  - pr-url: https://github.com/electron/electron/pull/35658
-    breaking-changes-header: deprecated-browserview
-```
--->
-
-Returns `BrowserView[]` - a sorted by z-index array of all BrowserViews that have been attached
-with `addBrowserView` or `setBrowserView`. The top-most BrowserView is the last element of the array.
-
-> [!WARNING]
-> The `BrowserView` class is deprecated, and replaced by the new
-> [`WebContentsView`](web-contents-view.md) class.
 
 #### `win.setTitleBarOverlay(options)` _Windows_ _Linux_
 

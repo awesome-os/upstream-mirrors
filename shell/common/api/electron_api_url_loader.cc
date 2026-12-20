@@ -50,7 +50,6 @@
 #include "shell/common/gin_helper/dictionary.h"
 #include "shell/common/gin_helper/promise.h"
 #include "shell/common/gin_helper/self_keep_alive.h"
-#include "shell/common/gin_helper/weak_persistent.h"
 #include "shell/common/gin_helper/wrappable_pointer_tags.h"
 #include "shell/common/node_includes.h"
 #include "shell/common/process_util.h"
@@ -300,7 +299,7 @@ class JSChunkedDataPipeGetter final
     data_producer_->Write(
         std::make_unique<BufferDataSource>(buffer),
         base::BindOnce(&JSChunkedDataPipeGetter::OnWriteChunkComplete,
-                       gin_helper::WrapWeakPersistent(this)));
+                       gin::WrapWeakPersistent(this)));
     return handle;
   }
 
@@ -462,6 +461,7 @@ class SimpleURLLoaderClient final
       const GURL& url,
       const std::optional<net::SchemefulSite>& top_level_site,
       const std::optional<base::UnguessableToken>& nonce,
+      bool has_cross_site_ancestor,
       const std::string& header_value,
       int32_t load_flags,
       const std::optional<net::CookiePartitionKey>& cookie_partition_key,
