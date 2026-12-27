@@ -4,6 +4,15 @@ namespace {
 namespace utf8_to_latin1 {
 using namespace simd;
 
+// Leading bytes counted back from the end of the input for the dynamic
+// safety margin: the least values proved in formal/safety_margins
+// (Block12.lean). convert_1_2_byte_utf8_to_latin1_16 stores 8 bytes for each 8
+// input bytes. convert runs it before it looks at the errors, possibly on 8
+// continuation bytes, so it needs 8. convert_with_errors runs it on checked
+// blocks, where 8 bytes hold at least 4 leading bytes, so it needs 4.
+constexpr size_t latin1_leading_bytes = 8;
+constexpr size_t latin1_with_errors_leading_bytes = 4;
+
 simdutf_really_inline size_t convert_1_2_byte_utf8_block_to_latin1(
     const char *in, uint64_t utf8_leading_mask, char *&latin1_output) {
   size_t consumed = 64;
@@ -163,10 +172,216 @@ struct validating_transcoder {
     return size - start;
   }
 
+  static simdutf_really_inline size_t convert_short_ends(const char *in,
+                                                         size_t size,
+                                                         uint32_t leading,
+                                                         char *latin1_output) {
+    const size_t count = count_ones(leading & 0xffff) +
+                         count_ones((leading >> 16) >> (32 - size));
+    if (size > 16) {
+      convert_1_2_byte_utf8_to_latin1_16<true, false>(in, uint16_t(leading),
+                                                      latin1_output);
+    }
+    const uint16_t last_leading = uint16_t(leading >> 16);
+    convert_1_2_byte_utf8_to_latin1_16<true, true>(
+        in + size - 16, last_leading,
+        latin1_output + count - count_ones(last_leading));
+    return count;
+  }
+
+  template <bool validate, class vec = simd8<uint8_t>,
+            class block = simd8x64<int8_t>>
+  static simdutf_never_inline size_t
+  convert_short_1_2_byte(const char *in, size_t size, char *latin1_output) {
+    constexpr size_t width = sizeof(vec);
+    const uint8_t *input = reinterpret_cast<const uint8_t *>(in);
+    if constexpr (validate) {
+      if (input[size - 1] >= 0xc0) {
+        return 0;
+      }
+    }
+    if constexpr (width == 32) {
+      if (size < 32) {
+        const vec ends = vec::load_ends(input, size);
+        const uint32_t leading = uint32_t(
+            (simd8<int8_t>(ends) > simd8<int8_t>::splat(-65)).to_bitmask());
+        if constexpr (validate) {
+          const uint32_t leads =
+              leading &
+              uint32_t(
+                  (simd8<int8_t>(ends) < simd8<int8_t>::splat(0)).to_bitmask());
+          const uint32_t misplaced = ((leads << 1) ^ ~leading) & 0xfffeffff;
+          const uint32_t latin1_leads = uint32_t(
+              ((ends & uint8_t(0xfe)) == vec::splat(0xc2)).to_bitmask());
+          if (misplaced | (leads ^ latin1_leads)) {
+            return 0;
+          }
+        }
+        return convert_short_ends(in, size, leading, latin1_output);
+      }
+    }
+    const vec first = vec::load(input);
+    vec error = vec::splat(0);
+    if constexpr (validate) {
+      error = check_special_cases(first, first.template prev<1>(vec::splat(0)));
+    }
+    if (size <= 32) {
+      uint32_t leading;
+      if constexpr (width == 32) {
+        leading = uint32_t(
+            (simd8<int8_t>(first) > simd8<int8_t>::splat(-65)).to_bitmask());
+      } else {
+        const vec last = vec::load(input + size - 16);
+        if constexpr (validate) {
+          if (size > 16) {
+            error |= check_special_cases(last, vec::load(input + size - 17));
+          }
+        }
+        leading =
+            uint32_t((simd8<int8_t>(first) > simd8<int8_t>::splat(-65))
+                         .to_bitmask()) |
+            (uint32_t(
+                 (simd8<int8_t>(last) > simd8<int8_t>::splat(-65)).to_bitmask())
+             << 16);
+      }
+      if constexpr (validate) {
+        if (!(leading & 1) || error.any_bits_set_anywhere()) {
+          return 0;
+        }
+      }
+      return convert_short_ends(in, size, leading, latin1_output);
+    }
+    uint64_t leading;
+    if constexpr (width == 32) {
+      const vec last = vec::load(input + size - 32);
+      if constexpr (validate) {
+        error |= check_special_cases(last, vec::load(input + size - 33));
+      }
+      leading = block(simd8<int8_t>(first), simd8<int8_t>(last)).lt(-65 + 1) ^
+                ~uint64_t(0);
+    } else {
+      const vec second = vec::load(input + 16);
+      const vec third = vec::load(input + size - 32);
+      const vec last = vec::load(input + size - 16);
+      if constexpr (validate) {
+        error |= check_special_cases(second, vec::load(input + 15));
+        error |= check_special_cases(third, vec::load(input + size - 33));
+        error |= check_special_cases(last, vec::load(input + size - 17));
+      }
+      leading = block(simd8<int8_t>(first), simd8<int8_t>(second),
+                      simd8<int8_t>(third), simd8<int8_t>(last))
+                    .lt(-65 + 1) ^
+                ~uint64_t(0);
+    }
+    if constexpr (validate) {
+      if (!(leading & 1) || error.any_bits_set_anywhere()) {
+        return 0;
+      }
+    }
+    const size_t first_half = count_ones(leading & 0xffffffff);
+    const size_t count = first_half + count_ones(leading >> (96 - size));
+    const size_t last_count = count_ones(leading >> 48);
+    const size_t half_count = count_ones(leading >> 32);
+    const size_t start_count = convert_1_2_byte_utf8_to_latin1_16<true, false>(
+        in, uint16_t(leading), latin1_output);
+    convert_1_2_byte_utf8_to_latin1_16<true, false>(
+        in + 16, uint16_t(leading >> 16), latin1_output + start_count);
+    convert_1_2_byte_utf8_to_latin1_16<true, false>(
+        in + size - 32, uint16_t(leading >> 32),
+        latin1_output + count - half_count);
+    convert_1_2_byte_utf8_to_latin1_16<true, true>(
+        in + size - 16, uint16_t(leading >> 48),
+        latin1_output + count - last_count);
+    return count;
+  }
+
+  static simdutf_really_inline size_t
+  convert_short_vectorized(const char *in, size_t size, char *latin1_output) {
+    switch (utf8_short::classify(in, size)) {
+    case utf8_short::kind::ascii:
+      std::memcpy(latin1_output, in, size);
+      return size;
+    case utf8_short::kind::one_two_byte:
+      return convert_short_1_2_byte<true>(in, size, latin1_output);
+    default:
+      return 0;
+    }
+  }
+
+  static simdutf_never_inline result
+  convert_short_with_errors(const char *in, size_t size, char *latin1_output) {
+    const size_t howmany = convert_short_vectorized(in, size, latin1_output);
+    if (howmany != 0) {
+      return result(error_code::SUCCESS, howmany);
+    }
+    SIMDUTF_VZEROUPPER();
+    return scalar::utf8_to_latin1::convert_with_errors(in, size, latin1_output);
+  }
+
+  static simdutf_never_inline result tail_with_errors(size_t prior_bytes,
+                                                      const char *in,
+                                                      size_t size,
+                                                      char *latin1_output,
+                                                      size_t written) {
+    if (size < 64) {
+      const size_t howmany = convert_short_vectorized(in, size, latin1_output);
+      if (howmany != 0) {
+        return result(error_code::SUCCESS, written + howmany);
+      }
+    }
+    SIMDUTF_VZEROUPPER();
+    result res = scalar::utf8_to_latin1::rewind_and_convert_with_errors(
+        prior_bytes, in, size, latin1_output);
+    res.count += res.error ? prior_bytes : written;
+    return res;
+  }
+
+  static simdutf_never_inline size_t convert_valid_tail(const char *in,
+                                                        size_t size,
+                                                        char *latin1_output,
+                                                        size_t written) {
+    if (size >= 64) {
+      const size_t split = utf8_short::split_point(in);
+      const size_t howmany = convert_short<false>(in, split, latin1_output);
+      written += howmany;
+      latin1_output += howmany;
+      in += split;
+      size -= split;
+    }
+    if (size < 64) {
+      return written + convert_short<false>(in, size, latin1_output);
+    }
+    SIMDUTF_VZEROUPPER();
+    return written +
+           scalar::utf8_to_latin1::convert_valid(in, size, latin1_output);
+  }
+
+  template <bool validate = true>
+  static simdutf_never_inline size_t convert_short(const char *in, size_t size,
+                                                   char *latin1_output) {
+    switch (utf8_short::classify(in, size)) {
+    case utf8_short::kind::ascii:
+      std::memcpy(latin1_output, in, size);
+      return size;
+    case utf8_short::kind::one_two_byte:
+      return convert_short_1_2_byte<validate>(in, size, latin1_output);
+    default:
+      SIMDUTF_VZEROUPPER();
+      if constexpr (validate) {
+        return scalar::utf8_to_latin1::convert(in, size, latin1_output);
+      } else {
+        return scalar::utf8_to_latin1::convert_valid(in, size, latin1_output);
+      }
+    }
+  }
+
   simdutf_really_inline size_t convert(const char *in, size_t size,
                                        char *latin1_output) {
-    if (size < 64) { // too short for the main loop
+    if (size < 8) {
       return scalar::utf8_to_latin1::convert(in, size, latin1_output);
+    }
+    if (size < 64) {
+      return convert_short(in, size, latin1_output);
     }
     size_t pos = 0;
     char *start{latin1_output};
@@ -175,15 +390,16 @@ struct validating_transcoder {
     // last 16 bytes, and if the data is valid, then it is entirely safe because
     // 16 UTF-8 bytes generate at least 4 bytes. However, you cannot
     // generally assume that you have valid UTF-8 input, so we are going to go
-    // back from the end counting 16 leading bytes, to give us a good margin.
+    // back from the end counting latin1_leading_bytes leading bytes, the margin
+    // proved in formal/safety_margins.
     size_t leading_byte = 0;
     size_t margin = size;
-    for (; margin > 0 && leading_byte < 16; margin--) {
+    for (; margin > 0 && leading_byte < latin1_leading_bytes; margin--) {
       leading_byte += (int8_t(in[margin - 1]) >
                        -65); // twos complement of -65 is 1011 1111 ...
     }
-    // If the input is long enough, then we have that margin is the sixteenth
-    // last leading byte.
+    // If the input is long enough, then margin is the position of the
+    // latin1_leading_bytes-th last leading byte.
     const size_t safety_margin = size - margin + 1; // to avoid overruns!
     while (pos + 64 + safety_margin <= size) {
       simd8x64<int8_t> input(reinterpret_cast<const int8_t *>(in + pos));
@@ -230,6 +446,13 @@ struct validating_transcoder {
     if (pos == size) {
       return latin1_output - start;
     }
+    if (size - pos < 64) {
+      const size_t howmany = convert_short(in + pos, size - pos, latin1_output);
+      if (howmany == 0) {
+        return 0;
+      }
+      return latin1_output + howmany - start;
+    }
     SIMDUTF_VZEROUPPER();
     size_t howmany =
         scalar::utf8_to_latin1::convert(in + pos, size - pos, latin1_output);
@@ -241,9 +464,12 @@ struct validating_transcoder {
 
   simdutf_really_inline result convert_with_errors(const char *in, size_t size,
                                                    char *latin1_output) {
-    if (size < 64) { // too short for the main loop
+    if (size < 8) {
       return scalar::utf8_to_latin1::convert_with_errors(in, size,
                                                          latin1_output);
+    }
+    if (size < 64) {
+      return convert_short_with_errors(in, size, latin1_output);
     }
     size_t pos = 0;
     char *start{latin1_output};
@@ -252,14 +478,16 @@ struct validating_transcoder {
     // last 16 bytes, and if the data is valid, then it is entirely safe because
     // 16 UTF-8 bytes generate at least 4 bytes. However, you cannot
     // generally assume that you have valid UTF-8 input, so we are going to go
-    // back from the end counting 8 leading bytes, to give us a good margin.
+    // back from the end counting latin1_with_errors_leading_bytes leading
+    // bytes, the margin proved in formal/safety_margins.
     size_t leading_byte = 0;
     size_t margin = size;
-    for (; margin > 0 && leading_byte < 8; margin--) {
+    for (; margin > 0 && leading_byte < latin1_with_errors_leading_bytes;
+         margin--) {
       leading_byte += (int8_t(in[margin - 1]) > -65);
     }
-    // If the input is long enough, then we have that margin is the eighth last
-    // leading byte.
+    // If the input is long enough, then margin is the position of the
+    // latin1_with_errors_leading_bytes-th last leading byte.
     const size_t safety_margin = size - margin + 1; // to avoid overruns!
     while (pos + 64 + safety_margin <= size) {
       simd8x64<int8_t> input(reinterpret_cast<const int8_t *>(in + pos));
@@ -309,15 +537,8 @@ struct validating_transcoder {
     // onward, with the ability to go back up to pos bytes, and read size-pos
     // bytes forward.
     SIMDUTF_VZEROUPPER();
-    result res = scalar::utf8_to_latin1::rewind_and_convert_with_errors(
-        pos, in + pos, size - pos, latin1_output);
-    if (res.error) { // In case of error, we want the error position
-      res.count += pos;
-      return res;
-    }
-    // In case of success, we want the number of words written
-    latin1_output += res.count;
-    return result(error_code::SUCCESS, latin1_output - start);
+    return tail_with_errors(pos, in + pos, size - pos, latin1_output,
+                            latin1_output - start);
   }
 
   simdutf_really_inline bool errors() const {

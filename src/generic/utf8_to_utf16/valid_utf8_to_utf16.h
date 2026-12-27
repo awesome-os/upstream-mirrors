@@ -8,14 +8,24 @@ using namespace simd;
 template <endianness endian>
 simdutf_warn_unused size_t convert_valid(const char *input, size_t size,
                                          char16_t *utf16_output) noexcept {
+  if (size < 8) {
+    return scalar::utf8_to_utf16::convert_valid<endian>(input, size,
+                                                        utf16_output);
+  }
+  if (size < 64) {
+    return validating_transcoder::convert_short<endian, false>(input, size,
+                                                               utf16_output);
+  }
   // The implementation is not specific to haswell and should be moved to the
   // generic directory.
   size_t pos = 0;
   char16_t *start{utf16_output};
-  // After a 1-byte/2-byte block, convert_1_2_byte_utf8_block_to_utf16 writes
-  // at most 5 code units past its output (the last 8 bytes hold at least 3
-  // leading bytes), and 16 valid bytes always give at least 6 code units.
-  const size_t safety_margin = 16; // to avoid overruns!
+  // The least margin proved in formal/safety_margins (Block12.lean). The last
+  // store of a 1-byte/2-byte block writes 8 code units for the last 8 bytes of
+  // the block, which may hold only 3 leading bytes before a lead byte at
+  // position 63: 13 valid bytes from there give at least 5 code units. The
+  // 12-byte loop needs 9 (3 on arm64).
+  const size_t safety_margin = 12;
   while (pos + 64 + safety_margin <= size) {
     // this loop could be unrolled further. For example, we could process the
     // mask far more than 64 bytes.
@@ -76,6 +86,11 @@ simdutf_warn_unused size_t convert_valid(const char *input, size_t size,
   pos += ascii;
   utf16_output += ascii;
   if (pos == size) {
+    return utf16_output - start;
+  }
+  if (size - pos < 64) {
+    utf16_output += validating_transcoder::convert_short<endian, false>(
+        input + pos, size - pos, utf16_output);
     return utf16_output - start;
   }
   utf16_output += scalar::utf8_to_utf16::convert_valid<endian>(

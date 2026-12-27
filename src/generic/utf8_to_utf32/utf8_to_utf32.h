@@ -4,6 +4,17 @@ namespace {
 namespace utf8_to_utf32 {
 using namespace simd;
 
+// Leading bytes counted back from the end of the input for the dynamic
+// safety margin: the least value proved in formal/safety_margins for the
+// kernels that compile this header. The LoongArch stores need 1,
+// but the 16-byte loads at pos + 51 need at least 2; the other kernels'
+// stores need 3.
+#if defined(SIMDUTF_IS_LSX) || defined(SIMDUTF_IS_LASX)
+constexpr size_t utf32_leading_bytes = 2;
+#else
+constexpr size_t utf32_leading_bytes = 3;
+#endif
+
 simdutf_really_inline simd8<uint8_t>
 check_special_cases(const simd8<uint8_t> input, const simd8<uint8_t> prev1) {
   // Bit 0 = Too Short (lead byte/ASCII followed by lead byte/ASCII)
@@ -158,10 +169,38 @@ struct validating_transcoder {
     return size - start;
   }
 
+  static simdutf_never_inline result convert_short_with_errors(
+      const char *in, size_t size, char32_t *utf32_output) {
+    if (utf8_short::classify(in, size) == utf8_short::kind::ascii) {
+      utf8_short::widen_ascii(in, size, utf32_output);
+      return result(error_code::SUCCESS, size);
+    }
+    SIMDUTF_VZEROUPPER();
+    return scalar::utf8_to_utf32::convert_with_errors(in, size, utf32_output);
+  }
+
+  template <bool validate = true>
+  static simdutf_never_inline size_t convert_short(const char *in, size_t size,
+                                                   char32_t *utf32_output) {
+    if (utf8_short::classify(in, size) == utf8_short::kind::ascii) {
+      utf8_short::widen_ascii(in, size, utf32_output);
+      return size;
+    }
+    SIMDUTF_VZEROUPPER();
+    if constexpr (validate) {
+      return scalar::utf8_to_utf32::convert(in, size, utf32_output);
+    } else {
+      return scalar::utf8_to_utf32::convert_valid(in, size, utf32_output);
+    }
+  }
+
   simdutf_really_inline size_t convert(const char *in, size_t size,
                                        char32_t *utf32_output) {
-    if (size < 64) { // too short for the main loop
+    if (size < 8) {
       return scalar::utf8_to_utf32::convert(in, size, utf32_output);
+    }
+    if (size < 64) {
+      return convert_short(in, size, utf32_output);
     }
     size_t pos = 0;
     char32_t *start{utf32_output};
@@ -170,14 +209,15 @@ struct validating_transcoder {
     // last 16 bytes, and if the data is valid, then it is entirely safe because
     // 16 UTF-8 bytes generate at least 4 words. However, you cannot
     // generally assume that you have valid UTF-8 input, so we are going to go
-    // back from the end counting 8 leading bytes, to give us a good margin.
+    // back from the end counting utf32_leading_bytes leading bytes, the margin
+    // proved in formal/safety_margins.
     size_t leading_byte = 0;
     size_t margin = size;
-    for (; margin > 0 && leading_byte < 8; margin--) {
+    for (; margin > 0 && leading_byte < utf32_leading_bytes; margin--) {
       leading_byte += (int8_t(in[margin - 1]) > -65);
     }
-    // If the input is long enough, then we have that margin is the eighth
-    // last leading byte.
+    // If the input is long enough, then margin is the position of the
+    // utf32_leading_bytes-th last leading byte.
     const size_t safety_margin = size - margin + 1; // to avoid overruns!
     while (pos + 64 + safety_margin <= size) {
       simd8x64<int8_t> input(reinterpret_cast<const int8_t *>(in + pos));
@@ -257,8 +297,11 @@ struct validating_transcoder {
 
   simdutf_really_inline result convert_with_errors(const char *in, size_t size,
                                                    char32_t *utf32_output) {
-    if (size < 64) { // too short for the main loop
+    if (size < 8) {
       return scalar::utf8_to_utf32::convert_with_errors(in, size, utf32_output);
+    }
+    if (size < 64) {
+      return convert_short_with_errors(in, size, utf32_output);
     }
     size_t pos = 0;
     char32_t *start{utf32_output};
@@ -267,14 +310,15 @@ struct validating_transcoder {
     // last 16 bytes, and if the data is valid, then it is entirely safe because
     // 16 UTF-8 bytes generate at least 4 words. However, you cannot
     // generally assume that you have valid UTF-8 input, so we are going to go
-    // back from the end counting 8 leading bytes, to give us a good margin.
+    // back from the end counting utf32_leading_bytes leading bytes, the margin
+    // proved in formal/safety_margins.
     size_t leading_byte = 0;
     size_t margin = size;
-    for (; margin > 0 && leading_byte < 8; margin--) {
+    for (; margin > 0 && leading_byte < utf32_leading_bytes; margin--) {
       leading_byte += (int8_t(in[margin - 1]) > -65);
     }
-    // If the input is long enough, then we have that margin is the eighth
-    // last leading byte.
+    // If the input is long enough, then margin is the position of the
+    // utf32_leading_bytes-th last leading byte.
     const size_t safety_margin = size - margin + 1; // to avoid overruns!
     while (pos + 64 + safety_margin <= size) {
       simd8x64<int8_t> input(reinterpret_cast<const int8_t *>(in + pos));

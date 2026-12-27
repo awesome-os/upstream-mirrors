@@ -59,9 +59,7 @@ arm_convert_utf16_to_utf8(const char16_t *buf, size_t len, char *utf8_out) {
   const uint16x8_t v_f800 = vmovq_n_u16((uint16_t)0xf800);
   const uint16x8_t v_d800 = vmovq_n_u16((uint16_t)0xd800);
   const uint16x8_t v_c080 = vmovq_n_u16((uint16_t)0xc080);
-  const size_t safety_margin =
-      12; // to avoid overruns, see issue
-          // https://github.com/simdutf/simdutf/issues/92
+  const size_t safety_margin = 12; // proved in formal/safety_margins
   while (end - buf >= std::ptrdiff_t(16 + safety_margin)) {
     uint16x8_t in = vld1q_u16(reinterpret_cast<const uint16_t *>(buf));
     if constexpr (!match_system(big_endian)) {
@@ -327,9 +325,7 @@ arm_convert_utf16_to_utf8_with_errors(const char16_t *buf, size_t len,
   const uint16x8_t v_f800 = vmovq_n_u16((uint16_t)0xf800);
   const uint16x8_t v_d800 = vmovq_n_u16((uint16_t)0xd800);
   const uint16x8_t v_c080 = vmovq_n_u16((uint16_t)0xc080);
-  const size_t safety_margin =
-      12; // to avoid overruns, see issue
-          // https://github.com/simdutf/simdutf/issues/92
+  const size_t safety_margin = 12; // proved in formal/safety_margins
 
   while (end - buf >= std::ptrdiff_t(16 + safety_margin)) {
     uint16x8_t in = vld1q_u16(reinterpret_cast<const uint16_t *>(buf));
@@ -676,9 +672,26 @@ arm64_utf8_length_from_utf16_bytemask(const char16_t *in, size_t size) {
     v_count = vaddq_u8(v_count, is_surrogate);
     count += vaddlvq_u8(v_count); // sum the counts in the vector
   }
+  if (pos != size) {
+    static const uint8_t keep[32] = {
+        0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,
+        0,    0,    0,    0,    0,    0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
+    const size_t rem = size - pos;
+    auto base_input =
+        vld2q_u8(reinterpret_cast<const uint8_t *>(in + size - N));
+    const size_t idx = big_endian == endianness::BIG ? 0 : 1;
+    const uint8x16_t lanes = vld1q_u8(keep + rem);
+    const uint8x16_t hi = vandq_u8(base_input.val[idx], lanes);
+    const uint8x16_t lo = vandq_u8(base_input.val[idx ^ 1], lanes);
+    auto c0 = vminq_u8(vorrq_u8(vandq_u8(lo, vdupq_n_u8(0x80)), hi), one);
+    auto c1 = vminq_u8(vandq_u8(hi, vdupq_n_u8(0xf8)), one);
+    auto is_surrogate = vcleq_u8(vsubq_u8(hi, vdupq_n_u8(0xd8)), vdupq_n_u8(7));
+    auto v_count = vaddq_u8(vaddq_u8(c1, c0), is_surrogate);
+    return count + size + vaddlvq_u8(v_count);
+  }
   count += pos;
-  return count + scalar::utf16::utf8_length_from_utf16<big_endian>(in + pos,
-                                                                   size - pos);
+  return count;
 }
 
 template <endianness big_endian>
