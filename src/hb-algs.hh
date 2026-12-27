@@ -957,13 +957,44 @@ hb_saturate_neg (T a)
 /* Convert a floating-point value to integer type T, saturating to T's
  * range instead of relying on the undefined behavior of an out-of-range
  * float-to-int conversion.  NaN saturates to the minimum of T. */
-template <typename T>
+template <typename T,
+	  hb_enable_if (std::numeric_limits<typename std::remove_cv<T>::type>::digits <=
+			std::numeric_limits<double>::digits)>
 static HB_ALWAYS_INLINE T
 hb_clamp_to (double v)
 {
+  using Base = typename std::remove_cv<T>::type;
+  static_assert (std::is_integral<Base>::value &&
+		 !std::is_same<Base, bool>::value, "");
+
   return (T) hb_clamp (v,
-		       (double) hb_int_min (T),
-		       (double) hb_int_max (T));
+		       (double) hb_int_min (Base),
+		       (double) hb_int_max (Base));
+}
+
+template <typename T,
+	  hb_enable_if (std::numeric_limits<typename std::remove_cv<T>::type>::digits >
+			std::numeric_limits<double>::digits)>
+static HB_ALWAYS_INLINE T
+hb_clamp_to (double v)
+{
+  using Base = typename std::remove_cv<T>::type;
+  static_assert (std::is_integral<Base>::value &&
+		 !std::is_same<Base, bool>::value, "");
+
+  /* T's minimum is 0 (unsigned) or -2^(bits-1) (signed two's complement),
+   * both exact in double.  T's maximum (2^(bits-1)-1 or 2^bits-1) is not
+   * exact in double once bits > 53: casting it to double rounds up to the
+   * next power of two, which overflows T on the cast back.  Compare
+   * against that exact power of two as an exclusive upper bound instead. */
+  using U = typename std::make_unsigned<Base>::type;
+  constexpr double lo = (double) hb_int_min (Base);
+  constexpr double half = (double) (U (1) << (sizeof (Base) * 8 - 1));
+  constexpr double hi = std::is_signed<Base>::value ? half : 2.0 * half;
+
+  if (unlikely (!std::isgreater (v, lo)))     return hb_int_min (Base);
+  if (unlikely (std::isgreaterequal (v, hi))) return hb_int_max (Base);
+  return (T) v;
 }
 
 template <typename T>
@@ -1237,13 +1268,14 @@ static inline unsigned int DIV_CEIL (const unsigned int a, unsigned int b)
 
 
 /* ARRAY_LENGTH (array) is a constant expression even for reference parameters,
- * and does not evaluate array. */
+ * and does not evaluate array. Return a value so forwarding references
+ * do not odr-use the integral_constant static data member. */
 template <typename Type> struct hb_array_length;
 template <typename Type, size_t n>
 struct hb_array_length<Type[n]> : std::integral_constant<size_t, n> {};
 
 #undef  ARRAY_LENGTH
-#define ARRAY_LENGTH(array) (hb_array_length<hb_remove_reference<decltype (array)>>::value)
+#define ARRAY_LENGTH(array) (size_t (hb_array_length<hb_remove_reference<decltype (array)>>::value))
 
 static inline void *
 hb_memcpy (void *__restrict dst, const void *__restrict src, size_t len)

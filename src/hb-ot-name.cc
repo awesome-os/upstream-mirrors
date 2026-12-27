@@ -86,8 +86,12 @@ hb_ot_name_get_utf (hb_face_t       *face,
     if (width == 2) /* UTF16-BE */
       return OT::hb_ot_name_convert_utf<hb_utf16_be_t, utf_t> (bytes, text_size, text);
 
-    if (width == 1) /* ASCII */
+    if (width == 1) /* Mac, Roman script */
+    {
+      if (name.is_mac_roman (idx))
+	return OT::hb_ot_name_convert_utf<hb_macroman_t, utf_t> (bytes, text_size, text);
       return OT::hb_ot_name_convert_utf<hb_ascii_t, utf_t> (bytes, text_size, text);
+    }
   }
 
   if (text_size)
@@ -111,6 +115,11 @@ hb_ot_name_get_utf (hb_face_t       *face,
  *
  * Fetches a font name from the OpenType 'name' table.
  * If @language is #HB_LANGUAGE_INVALID, English ("en") is assumed.
+ * The search tries @language and its more specific variants, then
+ * successively shorter prefixes and their variants. For example,
+ * "en-ca" falls back to "en", which also matches "en-us" and "en-gb".
+ * At each step, the best encoding is preferred, then an exact match
+ * for the current prefix, then the first record in the font.
  * Returns string in UTF-8 encoding. A NUL terminator is always written
  * for convenience, and isn't included in the output @text_size.
  *
@@ -142,6 +151,11 @@ hb_ot_name_get_utf8 (hb_face_t       *face,
  *
  * Fetches a font name from the OpenType 'name' table.
  * If @language is #HB_LANGUAGE_INVALID, English ("en") is assumed.
+ * The search tries @language and its more specific variants, then
+ * successively shorter prefixes and their variants. For example,
+ * "en-ca" falls back to "en", which also matches "en-us" and "en-gb".
+ * At each step, the best encoding is preferred, then an exact match
+ * for the current prefix, then the first record in the font.
  * Returns string in UTF-16 encoding. A NUL terminator is always written
  * for convenience, and isn't included in the output @text_size.
  *
@@ -172,6 +186,11 @@ hb_ot_name_get_utf16 (hb_face_t       *face,
  *
  * Fetches a font name from the OpenType 'name' table.
  * If @language is #HB_LANGUAGE_INVALID, English ("en") is assumed.
+ * The search tries @language and its more specific variants, then
+ * successively shorter prefixes and their variants. For example,
+ * "en-ca" falls back to "en", which also matches "en-us" and "en-gb".
+ * At each step, the best encoding is preferred, then an exact match
+ * for the current prefix, then the first record in the font.
  * Returns string in UTF-32 encoding. A NUL terminator is always written
  * for convenience, and isn't included in the output @text_size.
  *

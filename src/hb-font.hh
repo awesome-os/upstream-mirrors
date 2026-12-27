@@ -238,17 +238,30 @@ struct hb_font_t
     /* Slant. */
     if (slant_xy)
     {
-      /* x_bearing/width and y_bearing/height are each clamped to the full
-       * hb_position_t range independently by the extent producers, so their
-       * sums and differences can overflow int32.  Accumulate in int64. */
+      /* Preserve float rounding for ordinary slants.  Widen the products
+       * if rounding the coordinates or shifts would lose the span. */
       int64_t y1 = extents->y_bearing;
       int64_t y2 = (int64_t) extents->y_bearing + extents->height;
+      float fy1 = (float) y1, fy2 = (float) y2;
+      float f1 = fy1 * slant_xy;
+      float f2 = fy2 * slant_xy;
+      double lo, span;
+      if (likely ((int64_t) fy1 == y1 && (int64_t) fy2 == y2 &&
+		  (y1 == y2 || f1 != f2)))
+      {
+	lo = (double) floorf (hb_min (f1, f2));
+	span = (double) ceilf (hb_max (f1, f2)) - lo;
+      }
+      else
+      {
+	double d1 = (double) y1 * (double) slant_xy;
+	double d2 = (double) y2 * (double) slant_xy;
+	lo = floor (hb_min (d1, d2));
+	span = ceil (hb_max (d1, d2)) - lo;
+      }
 
-      int64_t x1 = (int64_t) extents->x_bearing + (int64_t) floorf (hb_min (y1 * slant_xy, y2 * slant_xy));
-      int64_t x2 = (int64_t) extents->x_bearing + extents->width + (int64_t) ceilf (hb_max (y1 * slant_xy, y2 * slant_xy));
-
-      extents->x_bearing = hb_clamp_to<hb_position_t> (x1);
-      extents->width = hb_clamp_to<hb_position_t> (x2 - x1);
+      extents->x_bearing = hb_clamp_to<hb_position_t> ((double) extents->x_bearing + lo);
+      extents->width = hb_clamp_to<hb_position_t> ((double) extents->width + span);
     }
 
     /* Embolden. */
@@ -674,8 +687,8 @@ struct hb_font_t
     if (synthetic && ret)
     {
       /* Slant */
-      if (slant_xy)
-        *x = hb_clamp_to<hb_position_t> (*x + roundf (*y * slant_xy));
+      if (slant_xy && *y)
+        *x = hb_clamp_to<hb_position_t> ((double) *x + (double) roundf ((float) *y * slant_xy));
 
       /* Embolden */
       if (!embolden_in_place)
@@ -1183,7 +1196,18 @@ struct hb_font_t
     x_strength = embolden_strength (x_scale, x_embolden);
     y_strength = embolden_strength (y_scale, y_embolden);
 
-    slant_xy = y_scale ? slant * x_scale / y_scale : 0.f;
+    if (!x_scale || !y_scale || std::isnan (slant))
+      slant_xy = 0.f;
+    else
+    {
+      /* A shear of 2^32 spans the entire hb_position_t range in one
+       * unit of y.  Bound the input too, allowing for the smallest
+       * nonzero scale ratio (2^-31), so the product cannot overflow. */
+      constexpr float limit = 1ULL << 32;
+      constexpr float input_limit = limit * (1U << 31);
+      float s = hb_clamp (slant, -input_limit, input_limit);
+      slant_xy = hb_clamp (s * (float) x_scale / (float) y_scale, -limit, limit);
+    }
 
     data.fini ();
 

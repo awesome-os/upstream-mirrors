@@ -89,6 +89,7 @@
 using hb_ft_advance_cache_t = hb_cache_t<16, 24, 8, false>;
 
 static void _hb_ft_face_destroy_static (void *data);
+static void _hb_ft_face_destroy_static_with_blob (void *data);
 
 struct hb_ft_font_t
 {
@@ -189,8 +190,10 @@ static void _hb_ft_hb_font_changed (hb_font_t *font, FT_Face ft_face)
   if (font->x_scale < 0) x_mult = -x_mult;
   if (font->y_scale < 0) y_mult = -y_mult;
 
+  /* INT_MIN has no positive counterpart. */
   if (FT_Set_Char_Size (ft_face,
-			abs (font->x_scale), abs (font->y_scale),
+			abs (hb_max (font->x_scale, -INT_MAX)),
+			abs (hb_max (font->y_scale, -INT_MAX)),
 			0, 0
 #if 0
 		    font->x_ppem * 72 * 64 / font->x_scale,
@@ -210,6 +213,11 @@ static void _hb_ft_hb_font_changed (hb_font_t *font, FT_Face ft_face)
     /* This contains the sign that was previously in x_mult/y_mult. */
     x_mult = (float) font->x_scale / x_scale;
     y_mult = (float) font->y_scale / y_scale;
+
+    /* A large scale over a small strike can overflow 16.16.  Stop short
+     * of -0x8000: FreeType 2.15.0 rejects a matrix that has that in it. */
+    x_mult = hb_clamp (x_mult, -32767.f, 32767.f);
+    y_mult = hb_clamp (y_mult, -32767.f, 32767.f);
 #endif
   }
   else
@@ -234,12 +242,25 @@ static void _hb_ft_hb_font_changed (hb_font_t *font, FT_Face ft_face)
     FT_Fixed *ft_coords = (FT_Fixed *) hb_calloc (num_coords, sizeof (FT_Fixed));
     if (ft_coords)
     {
-      /* Within 16.16, which is what FreeType takes it for and all that
-       * FT_Fixed holds where long is 32 bits.  FreeType then brings it
-       * into the range of the axis. */
-      for (unsigned int i = 0; i < num_coords; i++)
+#ifdef HAVE_FT_SET_VAR_BLEND_COORDINATES
+      /* hb_font_set_var_coords_normalized() leaves all design coordinates
+       * as NaN.  Pass the normalized coordinates in 16.16 instead of 2.14. */
+      if (hb_all (hb_array (coords, num_coords), [] (float v) { return std::isnan (v); }))
+      {
+	for (unsigned int i = 0; i < num_coords; i++)
+	  ft_coords[i] = hb_clamp (font->coords[i], -(1<<14), +(1<<14)) * 4;
+	FT_Set_Var_Blend_Coordinates (ft_face, num_coords, ft_coords);
+      }
+      else
+#endif
+      {
+	/* Within 16.16, which is what FreeType takes it for and all that
+	 * FT_Fixed holds where long is 32 bits.  FreeType then brings it
+	 * into the range of the axis. */
+	for (unsigned int i = 0; i < num_coords; i++)
 	  ft_coords[i] = hb_clamp_to<int32_t> (coords[i] * 65536.f);
-      FT_Set_Var_Design_Coordinates (ft_face, num_coords, ft_coords);
+	FT_Set_Var_Design_Coordinates (ft_face, num_coords, ft_coords);
+      }
       hb_free (ft_coords);
     }
   }
@@ -1218,7 +1239,17 @@ _hb_ft_font_set_funcs (hb_font_t *font, FT_Face ft_face, bool unref,
   bool symbol = ft_face->charmap && ft_face->charmap->encoding == FT_ENCODING_MS_SYMBOL;
 
   hb_ft_font_t *ft_font = _hb_ft_font_create (ft_face, symbol, unref, static_library);
-  if (unlikely (!ft_font)) return;
+  if (unlikely (!ft_font))
+  {
+    if (unref)
+    {
+      if (static_library)
+	_hb_ft_face_destroy_static_with_blob (ft_face);
+      else
+	_hb_ft_face_destroy (ft_face);
+    }
+    return;
+  }
 
   hb_font_set_funcs (font,
 		     _hb_ft_get_font_funcs (),

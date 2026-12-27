@@ -36,6 +36,15 @@ namespace OT {
 
 using rebase_tent_result_scratch_t = hb_pair_t<rebase_tent_result_t, rebase_tent_result_t>;
 
+/* The non-zero peaks of a shared tuple that has just one or two of
+ * them, with their axes in increasing order.  peak[0] is zero if the
+ * tuple is not of that kind; peak[1] is zero if it has one only. */
+struct hb_tuple_peaks_t
+{
+  uint16_t axis[2];
+  int16_t peak[2];
+};
+
 /* https://docs.microsoft.com/en-us/typography/opentype/spec/otvarcommonformats#tuplevariationheader */
 struct TupleVariationHeader
 {
@@ -113,7 +122,8 @@ struct TupleVariationHeader
   HB_ALWAYS_INLINE
   float calculate_scalar (hb_array_t<const int> coords, unsigned int coord_count,
 			   const hb_array_t<const F2DOT14> shared_tuples,
-			   hb_scalar_cache_t *shared_tuple_scalar_cache = (hb_scalar_cache_t *) &Null(hb_scalar_cache_t)) const
+			   hb_scalar_cache_t *shared_tuple_scalar_cache = (hb_scalar_cache_t *) &Null(hb_scalar_cache_t),
+			   const hb_vector_t<hb_tuple_peaks_t> *shared_tuple_peaks = nullptr) const
   {
     unsigned tuple_index = tupleIndex;
     unsigned int index = tuple_index & TupleIndex::TupleIndexMask;
@@ -128,6 +138,32 @@ struct TupleVariationHeader
       float scalar;
       if (likely (shared_tuple_scalar_cache->get (index, &scalar)))
 	return scalar;
+    }
+
+    /* As above: only a plain shared tuple passes this range test. */
+    if (shared_tuple_peaks &&
+	likely ((tuple_index & ~TupleIndex::PrivatePointNumbers) < shared_tuple_peaks->length))
+    {
+      const auto &peaks = shared_tuple_peaks->arrayZ[index];
+      if (likely (peaks.peak[0]))
+      {
+	/* Same arithmetic as the loop below, for the axes that count. */
+	float scalar = 1.f;
+	for (unsigned n = 0; n < 2; n++)
+	{
+	  int peak = peaks.peak[n];
+	  if (!peak) break;
+
+	  int v = coords[peaks.axis[n]];
+	  if (!v) { scalar = 0.f; break; }
+	  if (v == peak) continue;
+
+	  if (v < hb_min (0, peak) || v > hb_max (0, peak)) { scalar = 0.f; break; }
+	  scalar *= (float) v / peak;
+	}
+	shared_tuple_scalar_cache->set (index, scalar);
+	return scalar;
+      }
     }
 
     const F2DOT14 *peak_tuple;
@@ -433,6 +469,11 @@ struct tuple_delta_t
 
     rebase_tent_result_t &solutions = scratch.first;
     rebase_tent (*tent, axis_limit, axis_triple_distances, solutions, scratch.second);
+    if (unlikely (solutions.in_error () || scratch.second.in_error ()))
+    {
+      out.ensure_error ();
+      return;
+    }
     for (unsigned i = 0; i < solutions.length; i++)
     {
       auto &t = solutions.arrayZ[i];
@@ -1399,9 +1440,8 @@ struct TupleVariationData
       if (!compile_all_point_sets ())
         return false;
 
-      /* total compiled byte size as TupleVariationData format, initialized to its
-       * min_size: 4 */
-      compiled_byte_size += 4;
+      /* The tuple store header is four bytes in gvar and five in GVAR. */
+      compiled_byte_size += TupleVariationData::min_size;
 
       if (use_shared_points)
       {

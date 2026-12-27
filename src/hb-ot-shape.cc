@@ -533,11 +533,15 @@ hb_set_unicode_props (hb_buffer_t *buffer,
     }
     /* Regional_Indicators are hairy as hell...
      * https://github.com/harfbuzz/harfbuzz/issues/2265 */
-    else if (unlikely (i && _hb_codepoint_is_regional_indicator (info[i].codepoint)))
+    else if (unlikely (_hb_codepoint_is_regional_indicator (info[i].codepoint)))
     {
-      if (_hb_codepoint_is_regional_indicator (info[i - 1].codepoint) &&
+      if (i &&
+	  _hb_codepoint_is_regional_indicator (info[i - 1].codepoint) &&
 	  !_hb_glyph_info_is_continuation (&info[i - 1]))
 	_hb_glyph_info_set_continuation (&info[i], buffer);
+      else
+	/* An unpaired one before it would change the pairing. */
+	buffer->unsafe_to_concat (i, i + 1);
     }
 #ifndef HB_NO_EMOJI_SEQUENCES
     else if (unlikely (_hb_glyph_info_is_zwj (&info[i])))
@@ -572,6 +576,11 @@ hb_set_unicode_props (hb_buffer_t *buffer,
     else if (unlikely (info[i].codepoint == 0x2044u /* FRACTION SLASH */))
       buffer->scratch_flags |= HB_BUFFER_SCRATCH_FLAG_HAS_FRACTION_SLASH;
   }
+
+  /* Text before the buffer would take the first character into its last
+   * grapheme.  Later continuations are flagged when forming clusters. */
+  if (count && _hb_glyph_info_is_continuation (&info[0]))
+    buffer->unsafe_to_concat (0, 1);
 }
 
 static void
@@ -616,6 +625,49 @@ hb_form_clusters (hb_buffer_t *buffer)
     buffer->merge_grapheme_clusters (start, end);
 }
 
+/* The native direction of a run can depend on it having a letter, or a number
+ * with no letter.  Flag the breaks that would leave a piece without the
+ * character that decided it, if the piece would then get another direction. */
+static void
+hb_flag_native_direction (hb_buffer_t *buffer,
+			  bool by_letter /* Otherwise, by number. */)
+{
+  const auto *info = buffer->info;
+  const unsigned count = buffer->len;
+
+  bool found_decider = false;
+  unsigned start = 0, end = 0;
+  for (unsigned i = 0; i < count; i++)
+  {
+    auto gc = _hb_glyph_info_get_general_category (&info[i]);
+    bool letter = HB_UNICODE_GENERAL_CATEGORY_IS_LETTER (gc);
+    bool number = gc == HB_UNICODE_GENERAL_CATEGORY_DECIMAL_NUMBER ||
+		  _hb_codepoint_is_regional_indicator (info[i].codepoint);
+
+    if (by_letter ? letter : number)
+    {
+      /* Characters before the first decider go with it; others go with
+       * the decider before them. */
+      if (found_decider)
+	buffer->unsafe_to_break (start, end);
+      else if (start < end)
+	buffer->unsafe_to_break (start, i + 1);
+
+      found_decider = true;
+      start = i;
+      end = i + 1;
+    }
+    else if (!by_letter || number)
+    {
+      if (start == end)
+	start = i;
+      end = i + 1;
+    }
+  }
+  if (found_decider)
+    buffer->unsafe_to_break (start, end);
+}
+
 static void
 hb_ensure_native_direction (hb_buffer_t *buffer)
 {
@@ -658,7 +710,15 @@ hb_ensure_native_direction (hb_buffer_t *buffer)
 	found_ri = true;
     }
     if ((found_number || found_ri) && !found_letter)
+    {
       horiz_dir = HB_DIRECTION_LTR;
+
+      /* Joining this to other text can change the direction of either. */
+      buffer->unsafe_to_concat ();
+    }
+
+    if (found_letter || found_number || found_ri)
+      hb_flag_native_direction (buffer, found_letter);
   }
 
   /* TODO vertical:
@@ -670,10 +730,30 @@ hb_ensure_native_direction (hb_buffer_t *buffer)
       (HB_DIRECTION_IS_VERTICAL   (direction) &&
        direction != HB_DIRECTION_TTB))
   {
+    /* A mark that starts the text will follow the next grapheme, and can
+     * change how that is normalized. */
+    if (buffer->len && unlikely (_hb_glyph_info_is_unicode_mark (&buffer->info[0])))
+      buffer->unsafe_to_break (0, buffer->group_end (0, _hb_grapheme_group_func) + 1);
+
     _hb_ot_layout_reverse_graphemes (buffer);
     buffer->props.direction = HB_DIRECTION_REVERSE (buffer->props.direction);
     buffer->swap_context ();
   }
+}
+
+/* Text before the buffer can have the base for a mark that has nothing but
+ * default ignorables before it.  This is in the direction we shape in. */
+static void
+hb_flag_leading_mark (hb_buffer_t *buffer)
+{
+  const auto *info = buffer->info;
+  const unsigned count = buffer->len;
+
+  unsigned i = 0;
+  while (i < count && unlikely (_hb_glyph_info_is_default_ignorable (&info[i])))
+    i++;
+  if (unlikely (i && i < count && _hb_glyph_info_is_unicode_mark (&info[i])))
+    buffer->unsafe_to_concat (0, i + 1);
 }
 
 
@@ -1242,6 +1322,7 @@ hb_ot_shape_internal (hb_ot_shape_context_t *c)
   hb_form_clusters (c->buffer);
 
   hb_ensure_native_direction (c->buffer);
+  hb_flag_leading_mark (c->buffer);
 
   if (c->plan->shaper->preprocess_text &&
       c->buffer->message(c->font, "start preprocess-text"))
