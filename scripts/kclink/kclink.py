@@ -14,8 +14,9 @@ KERNEL is the kernel, linked at the addresses of its slots in the collection (th
 The output's addresses are the kernel's: the collection's header sits as far below the kernel's __TEXT as in BASE.
 
 Every pointer goes into the collection's chained fixups (DYLD_CHAINED_PTR_64_KERNEL_CACHE). A kept kext's pointers into
-BASE's kernel go to the same symbol in KERNEL (BASE's kernel symbol table names them); --rebind sends the pointer at
-ADDRESS (in BASE) to another of KERNEL's symbols.
+BASE's kernel go to the same symbol in KERNEL (BASE's kernel symbol table names them), one into a symbol's bytes as
+far into the symbol of that name, which has to be that long in KERNEL; --rebind sends the pointer at ADDRESS (in BASE)
+to another of KERNEL's symbols.
 
 A native kext's spec (JSON): name, bundle, version, objects (a JSON list of object files; relative paths are from the
 directory kclink runs in), start, stop, libraries, personalities, plist (more Info.plist keys), patch_personalities
@@ -23,6 +24,7 @@ directory kclink runs in), start, stop, libraries, personalities, plist (more In
 kernel or kept kext uses, first fit. Its symbols, as linked, are written to OUTPUT with suffix .natives.json."""
 import argparse
 import base64
+import bisect
 import json
 import os
 import plistlib
@@ -236,13 +238,16 @@ def main():
     for n, t, sc, d, v in old_kernel.symbols():
         if not t & N_STAB and (t & N_TYPE) == N_SECT:
             old_ksyms.setdefault(v, []).append(n)
-    ksyms, kexports = {}, {}
+    old_starts = sorted(old_ksyms)
+    ksyms, kexports, kstarts = {}, {}, set()
     for n, t, sc, d, v in kernel.symbols():
         if not t & N_STAB and (t & N_TYPE) == N_SECT:
+            kstarts.add(v)
             if t & N_EXT:
                 kexports[n] = ksyms[n] = v
             else:
                 ksyms.setdefault(n, v)
+    kstarts = sorted(kstarts)
 
     def in_old_kernel(va):
         return any(s.contains(va) for s in old_kernel.segments if s.name != '__LINKEDIT')
@@ -282,12 +287,18 @@ def main():
             fixups[loc] = Fixup(u64(f.target + slide), f.key, f.div, f.addr_div)
             continue
         if in_old_kernel(f.target):
-            names = old_ksyms.get(f.target, [])
+            i = bisect.bisect_right(old_starts, f.target)
+            start = old_starts[i - 1] if i else f.target
+            names, into = old_ksyms.get(start, []), f.target - start
             new = next((kexports[n] for n in names if n in kexports), None)
             if new is None:
                 new = next((ksyms[n] for n in names if n in ksyms), None)
+            if new is not None and into:
+                i = bisect.bisect_right(kstarts, new)
+                new = new + into if i == len(kstarts) or new + into < kstarts[i] else None
             if new is None:
-                unbound.setdefault(owner, set()).add(f'{names[0] if names else "?"} ({f.target:#x})')
+                unbound.setdefault(owner, set()).add(f'{names[0] if names else "?"}{f"+{into:#x}" if into else ""}'
+                                                     f' ({f.target:#x})')
                 continue
             to_kernel += 1
             fixups[loc] = Fixup(new, f.key, f.div, f.addr_div)
@@ -345,9 +356,8 @@ def main():
     kept_syms = {}
     native_linked = {}
 
-    def base_vtable(spec):
-        """The address of the spec's `vtable` superclass's vtable, in the kept or already-linked native kext that has it."""
-        vt = spec['vtable']
+    def base_vtable(spec, vt):
+        """The address of a `vtable` entry's superclass's vtable, in the kept or already-linked native kext that has it."""
         name = f'__ZTV{len(vt["base"])}{vt["base"]}'
         if vt['base_kext'] in keep:
             if vt['base_kext'] not in kept_syms:
@@ -384,24 +394,22 @@ def main():
     natives = {}
     linked = []
     for spec, kx in specs:
-        inherited = None
-        if spec.get('vtable'):
-            bvt = base_vtable(spec)
-            inherited = lambda j, bvt=bvt: slot(bvt, j)     # noqa: E731
-        try:
-            r = kx.link(resolve, inherited)
-        except kextld.LinkError as e:
-            fail(str(e))
-        if spec.get('vtable'):
-            # the slots this kext does not override must be its superclass's: a header that does not match the
-            # superclass the collection has shows here
-            vt, nvt = spec['vtable'], kx.vtable()
+        vts = kx.vtable_specs()
+        bvts = [base_vtable(spec, vt) for vt in vts]
+        for vt, bvt in zip(vts, bvts):
             # the spec's slot count is the superclass's own in this collection: a superclass that gained virtual methods
             # (macOS 27.3's IOMobileFramebuffer is larger) has slots the check below would not look at
             real = max((j for j in range(bvt[1]) if slot(bvt, j) is not None), default=-1) + 1
             if vt['slots'] != real:
                 fail(f'{spec["bundle"]}: the spec says {vt["base"]}\'s vtable has {vt["slots"]} slots, this collection\'s has {real}')
-            own = [(kx.segs[s]['addr'], kx.segs[s]['addr'] + kx.segs[s]['size']) for s in kx.segs if kx.segs[s]['size']]
+        try:
+            r = kx.link(resolve, lambda k, j: slot(bvts[k], j))
+        except kextld.LinkError as e:
+            fail(str(e))
+        own = [(kx.segs[s]['addr'], kx.segs[s]['addr'] + kx.segs[s]['size']) for s in kx.segs if kx.segs[s]['size']]
+        for vt, bvt, nvt in zip(vts, bvts, kx.vtables()):
+            # the slots this kext does not override must be its superclass's: a header that does not match the
+            # superclass the collection has shows here
             bad = []
             for j in range(vt['slots']):
                 if j in vt.get('ignore_slots', []):
