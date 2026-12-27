@@ -964,7 +964,9 @@ static CURLcode append2query(struct OperationConfig *config,
     CURLU *uh = curl_url();
     if(uh) {
       CURLUcode uerr;
-      uerr = curl_url_set(uh, CURLUPART_URL, per->url, CURLU_GUESS_SCHEME);
+      uerr = curl_url_set(uh, CURLUPART_URL, per->url,
+                          CURLU_GUESS_SCHEME |
+                          (config->path_as_is ? CURLU_PATH_AS_IS : 0));
       if(uerr) {
         result = urlerr_cvt(uerr);
         errorf("(%d) Could not parse the URL, "
@@ -1140,7 +1142,7 @@ static CURLcode setup_outfile(struct OperationConfig *config,
                               struct per_transfer *per,
                               struct getout *u,
                               struct OutStruct *outs,
-                              bool *skipped)
+                              bool *skipped, FILE *err)
 {
   struct State *state = &global->state;
 
@@ -1148,8 +1150,8 @@ static CURLcode setup_outfile(struct OperationConfig *config,
   /* if --out-null or output to stdout, return */
   if(outs->out_null ||
      (!u->useremote && (!u->outfile || !strcmp("-", u->outfile)))) {
-    per->outfile = u->outfile;
-    u->outfile = NULL;
+    /* Keep an explicit '-' on the URL node for all glob expansions. */
+    per->terminal_binary_ok = (u->outfile && !strcmp("-", u->outfile));
     return CURLE_OK;
   }
 
@@ -1187,7 +1189,8 @@ static CURLcode setup_outfile(struct OperationConfig *config,
     else if(result) {
       /* bad globbing */
       if(state->urlglob.error) {
-        glob_show_error(&state->urlglob, u->outfile, tool_stderr, result);
+        if(err)
+          glob_show_error(&state->urlglob, u->outfile, err, result);
         config->synthetic_error = TRUE;
       }
       else
@@ -1441,7 +1444,8 @@ static CURLcode setup_transfer_upload(struct OperationConfig *config,
       check_stdin_upload(config, per);
     else {
       /* We have specified a file to upload and it is not "-" */
-      result = add_file_name_to_url(per->curl, &per->url, per->uploadfile);
+      result = add_file_name_to_url(per->curl, &per->url, per->uploadfile,
+                                    (bool)config->path_as_is);
       if(result)
         return result;
     }
@@ -1560,7 +1564,7 @@ static CURLcode create_single(struct OperationConfig *config,
       break;
     }
 
-    result = setup_outfile(config, per, u, outs, skipped);
+    result = setup_outfile(config, per, u, outs, skipped, err);
     if(result)
       goto fail;
 
@@ -1589,9 +1593,6 @@ static CURLcode create_single(struct OperationConfig *config,
          then set stdout to be binary */
       CURL_BINMODE(stdout);
     }
-
-    /* explicitly passed to stdout means okaying binary gunk */
-    config->terminal_binary_ok = (per->outfile && !strcmp(per->outfile, "-"));
 
     setup_header_cb(config, &per->hdrcbdata, u, outs, heads, &etag_first);
 
