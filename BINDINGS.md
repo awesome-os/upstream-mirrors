@@ -25,7 +25,9 @@ This is a set of recommendations and guidelines for binding authors, meant to he
 | [raylib](https://github.com/raysan5/raylib)                                              | **6.0**          | [C/C++](https://en.wikipedia.org/wiki/C_(programming_language))         | Zlib                 |
 | [raylib-ada](https://github.com/Fabien-Chouteau/raylib-ada)                              | **6.0**          | [Ada](https://en.wikipedia.org/wiki/Ada_(programming_language))         | MIT                  |
 | [raylib-asm](https://github.com/gAndy50/ASMRay)                                          | **6.0**          | [Assembly (x86)](https://en.wikipedia.org/wiki/X86_assembly_language)   | Zlib                 |
+| [raylib-nasm](https://github.com/CodingGreenAvocado/Raylib-NASM) | **6.2** | [Assembly (64-bit NASM)](https://www.nasm.us/doc/nasm13.html) | MIT
 | [raylib-beef](https://github.com/Starpelly/raylib-beef)                                  | **auto**         | [Beef](https://www.beeflang.org)                                        | MIT                  |
+| [raylib-blood-bindings](https://github.com/spinualexandru/raylib-blood-bindings)         | **6.5-dev**      | [Blood](https://blood-lang.org/)                                        | Zlib                 |
 | [raybit](https://github.com/Alex-Velez/raybit)                                           | 5.0              | [Brainfuck](https://en.wikipedia.org/wiki/Brainfuck)                    | MIT                  |
 | [raylib-c3](https://github.com/c3lang/vendor/tree/main/libraries/raylib6.c3l)            | **6.0**          | [C3](https://c3-lang.org)                                               | MIT                  |
 | [raylib.c3l](https://github.com/NexushasTaken/raylib.c3l)                                | **6.2**          | [C3](https://c3-lang.org)                                               | MIT                  |
@@ -78,7 +80,7 @@ This is a set of recommendations and guidelines for binding authors, meant to he
 | [raylib_mojo](https://github.com/willGuimont/raylib_mojo)                                | **6.0**          | [Mojo](https://www.modular.com/mojo)                                    | ZLib                 |
 | [raymojo](https://github.com/RobertFlexx/raymojo)                                        | **6.0**          | [Mojo](https://www.modular.com/mojo)                                    | GPLv3                |
 | [raymod](https://github.com/RobertFlexx/raymod)                                          | **6.0**          | [Modula-2](https://en.wikipedia.org/wiki/Modula-2) / [Modula-3](https://en.wikipedia.org/wiki/Modula-3) | Apache-2.0 |
-| [Raylib.nelua](https://github.com/AuzFox/Raylib.nelua)                                   | **6.5-dev**      | [nelua](https://nelua.io)                                               | Zlib                 |
+| [Raylib.nelua](https://github.com/AuzFox/Raylib.nelua)                                   | **6.1-dev**      | [nelua](https://nelua.io)                                               | Zlib                 |
 | [raylib-bindings](https://github.com/vaiorabbit/raylib-bindings)                         | **6.5-dev**      | [Ruby](https://www.ruby-lang.org/en)                                    | Zlib                 |
 | [node-raylib](https://github.com/RobLoach/node-raylib)                                   | 5.5              | [Node.js](https://nodejs.org/en)                                        | Zlib                 |
 | [raylib-odin](https://github.com/odin-lang/Odin/tree/master/vendor/raylib)               | **6.0**          | [Odin](https://odin-lang.org)                                           | Zlib                 |

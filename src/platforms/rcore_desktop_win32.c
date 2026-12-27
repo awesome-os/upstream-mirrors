@@ -220,6 +220,8 @@ typedef struct {
     char *clipboardText;
 } PlatformData;
 
+typedef HANDLE HDROP;
+
 // Define WGL function pointer types (no wglext.h needed)
 typedef HGLRC (WINAPI *PFNWGLCREATECONTEXTATTRIBSARBPROC)(HDC, HGLRC, const int *);
 typedef BOOL (WINAPI *PFNWGLCHOOSEPIXELFORMATARBPROC)(HDC, const int *, const FLOAT *, UINT, int *, UINT *);
@@ -2230,7 +2232,7 @@ void PollInputEvents(void)
                     SHORT sThumbRX = state.Gamepad.sThumbRX;
                     SHORT sThumbRY = state.Gamepad.sThumbRY;
 
-                    // Convert thumbsticks from SHORT (-32768 -> 32767) to float
+                    // Convert thumbsticks from SHORT (-32768..32767) to float
                     CORE.Input.Gamepad.axisState[i][GAMEPAD_AXIS_LEFT_X] = (sThumbLX < 0)? (float)sThumbLX/32768.0f : (float)sThumbLX/32767.0f;
                     CORE.Input.Gamepad.axisState[i][GAMEPAD_AXIS_LEFT_Y] = (sThumbLY < 0)? (float)-sThumbLY/32768.0f : (float)-sThumbLY/32767.0f;
                     CORE.Input.Gamepad.axisState[i][GAMEPAD_AXIS_RIGHT_X] = (sThumbRX < 0)? (float)sThumbRX/32768.0f : (float)sThumbRX/32767.0f;
@@ -2773,6 +2775,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpara
     {
         case WM_CREATE:
         {
+            DragAcceptFiles(hwnd, TRUE); // Enable file drag and drop
+            
             // WARNING: Not recommended to do OpenGL intialization at this point
 
         } break;
@@ -3142,7 +3146,40 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpara
         {
             UpdateWindowsKeyNames();
         } break;
+        case WM_DROPFILES:
+        {
+            HDROP hDrop = (HDROP)wparam;
+            
+            // Free previously stored paths
+            for (unsigned int i = 0; i < CORE.Window.dropFileCount; i++) RL_FREE(CORE.Window.dropFilepaths[i]);
+            RL_FREE(CORE.Window.dropFilepaths);
 
+            // Get the number of dropped files
+            CORE.Window.dropFileCount = DragQueryFileW(hDrop, 0xFFFFFFFF, NULL, 0);
+            
+            // Initialize pointers for file paths
+            CORE.Window.dropFilepaths = (char **)RL_CALLOC(CORE.Window.dropFileCount, sizeof(char *));
+            
+            WCHAR wideFilepath[MAX_PATH] = { 0 }; // MAX_PATH = 260 by default
+
+            // Get dropped filenames
+            for (UINT i = 0; i < CORE.Window.dropFileCount; i++)
+            {
+                memset(wideFilepath, 0, MAX_PATH*sizeof(WCHAR));
+                
+                CORE.Window.dropFilepaths[i] = (char *)RL_CALLOC(MAX_FILEPATH_LENGTH, sizeof(char));
+
+                if (DragQueryFileW(hDrop, i, wideFilepath, MAX_PATH))
+                {
+                    // Convert UTF-16 to UTF-8
+                    int filepathLength = WideCharToMultiByte(CP_UTF8, 0, wideFilepath, -1, NULL, 0, NULL, NULL);
+                    if (filepathLength > 0) WideCharToMultiByte(CP_UTF8, 0, wideFilepath, -1, CORE.Window.dropFilepaths[i], filepathLength, NULL, NULL);
+                }
+            }
+
+            // Release the HDROP handle
+            DragFinish(hDrop);
+        } break;
         default: result = DefWindowProcW(hwnd, msg, wparam, lparam); // Message passed directly for execution (default behaviour)
     }
     //------------------------------------------------------------------------------------
@@ -3370,10 +3407,12 @@ static void UpdateWindowsKeyNames(void)
 // NOTE: Key must be checked against printable ranges before calling
 static int KeySlot(int key)
 {
-    if (key <= KEY_GRAVE) return key - KEY_APOSTROPHE;  // 39-96   -> 0-57
-    if (key <= KEY_KP_ADD) return 58 + key - KEY_KP_0;  // 320-334 -> 58-72
+    int mappedKey = 73; // KEY_KP_EQUAL
+    
+    if (key <= KEY_GRAVE) mappedKey = (key - KEY_APOSTROPHE); // Maps keys [39-96] to [0-57]
+    else if (key <= KEY_KP_ADD) mappedKey = (58 + key - KEY_KP_0); // Maps keys [320-334] to [58-72]
 
-    return 73; // KEY_KP_EQUAL
+    return mappedKey; 
 }
 
 // Handle window resizing event

@@ -299,10 +299,10 @@ extern void LoadFontDefault(void)
         }
         else currentPosX = testPosX;
 
-        // NOTE: On default font character offsets and xAdvance are not required
+        // NOTE: On default font character offsets are not required, xAdvance is the character width
         defaultFont.glyphs[i].offsetX = 0;
         defaultFont.glyphs[i].offsetY = 0;
-        defaultFont.glyphs[i].advanceX = 0;
+        defaultFont.glyphs[i].advanceX = charsWidth[i];
 
         // Fill character image data from fontClear data
         defaultFont.glyphs[i].image = ImageFromImage(imFont, defaultFont.recs[i]);
@@ -372,7 +372,7 @@ Font LoadFont(const char *fileName)
         UnloadImage(image);
     }
 
-    if (font.texture.id == 0) TRACELOG(LOG_WARNING, "FONT: [%s] Failed to load font texture -> Using default font", fileName);
+    if (font.texture.id == 0) TRACELOG(LOG_WARNING, "FONT: [%s] Failed to load font, using default font", fileName);
     else
     {
         SetTextureFilter(font.texture, TEXTURE_FILTER_POINT); // By default, set point filter (the best performance)
@@ -520,10 +520,10 @@ Font LoadFontFromImage(Image image, Color key, int firstChar)
         // Get character rectangle in the font atlas texture
         font.recs[i] = tempCharRecs[i];
 
-        // NOTE: On image based fonts (XNA style), character offsets and xAdvance are not required (set to 0)
+        // NOTE: On image based fonts (XNA style), character offsets are not required (set to 0), xAdvance is the character width
         font.glyphs[i].offsetX = 0;
         font.glyphs[i].offsetY = 0;
-        font.glyphs[i].advanceX = 0;
+        font.glyphs[i].advanceX = (int)tempCharRecs[i].width;
 
         // Fill character image data from imFontClear data
         font.glyphs[i].image = ImageFromImage(imFontClear, tempCharRecs[i]);
@@ -1259,8 +1259,7 @@ void DrawTextEx(Font font, const char *text, Vector2 position, float fontSize, f
                 DrawTextCodepoint(font, codepoint, (Vector2){ position.x + textOffsetX, position.y + textOffsetY }, fontSize, tint);
             }
 
-            if (font.glyphs[index].advanceX == 0) textOffsetX += (font.recs[index].width*scaleFactor + spacing);
-            else textOffsetX += ((float)font.glyphs[index].advanceX*scaleFactor + spacing);
+            textOffsetX += ((float)font.glyphs[index].advanceX*scaleFactor + spacing);
         }
 
         i += codepointByteCount;   // Move text bytes counter to next codepoint
@@ -1284,6 +1283,8 @@ void DrawTextPro(Font font, const char *text, Vector2 position, Vector2 origin, 
 // Draw one character (codepoint)
 void DrawTextCodepoint(Font font, int codepoint, Vector2 position, float fontSize, Color tint)
 {
+    if (font.texture.id == 0) font = GetFontDefault();  // Security check in case of not valid font
+
     // Character index position in sprite font
     // NOTE: In case a codepoint is not available in the font, index returned points to '?'
     int index = GetGlyphIndex(font, codepoint);
@@ -1308,6 +1309,8 @@ void DrawTextCodepoint(Font font, int codepoint, Vector2 position, float fontSiz
 // Draw multiple characters (codepoints)
 void DrawTextCodepoints(Font font, const int *codepoints, int codepointCount, Vector2 position, float fontSize, float spacing, Color tint)
 {
+    if (font.texture.id == 0) font = GetFontDefault();  // Security check in case of not valid font
+
     float textOffsetY = 0;          // Offset between lines (on linebreak '\n')
     float textOffsetX = 0.0f;       // Offset X to next character to draw
 
@@ -1330,8 +1333,7 @@ void DrawTextCodepoints(Font font, const int *codepoints, int codepointCount, Ve
                 DrawTextCodepoint(font, codepoints[i], (Vector2){ position.x + textOffsetX, position.y + textOffsetY }, fontSize, tint);
             }
 
-            if (font.glyphs[index].advanceX == 0) textOffsetX += (font.recs[index].width*scaleFactor + spacing);
-            else textOffsetX += ((float)font.glyphs[index].advanceX*scaleFactor + spacing);
+            textOffsetX += ((float)font.glyphs[index].advanceX*scaleFactor + spacing);
         }
     }
 }
@@ -1392,8 +1394,7 @@ Vector2 MeasureTextEx(Font font, const char *text, float fontSize, float spacing
 
         if (letter != '\n')
         {
-            if (font.glyphs[index].advanceX > 0) textWidth += font.glyphs[index].advanceX;
-            else textWidth += (font.recs[index].width + font.glyphs[index].offsetX);
+            textWidth += font.glyphs[index].advanceX;
         }
         else
         {
@@ -1448,8 +1449,7 @@ Vector2 MeasureTextCodepoints(Font font, const int *codepoints, int length, floa
         {
             glyphCounter++;
 
-            if (font.glyphs[index].advanceX > 0) textWidth += font.glyphs[index].advanceX;
-            else textWidth += (font.recs[index].width + font.glyphs[index].offsetX);
+            textWidth += font.glyphs[index].advanceX;
         }
         else
         {
@@ -2881,6 +2881,7 @@ static GlyphInfo *LoadFontDataBDF(const unsigned char *fileData, int dataSize, c
     int fontBBxoff0 = 0;            // Font base character bounding box X0 offset
     int fontBByoff0 = 0;            // Font base character bounding box Y0 offset
     int fontAscent = 0;             // Font ascent
+    int fontDWidthX = 0;            // Font base character advance X
 
     bool charStarted = false;       // Has character started (STARTCHAR)
     bool charBitmapStarted = false; // Has bitmap data started (BITMAP)
@@ -3053,6 +3054,13 @@ static GlyphInfo *LoadFontDataBDF(const unsigned char *fileData, int dataSize, c
                 continue;
             }
 
+            // DWIDTH
+            if (strstr(buffer, "DWIDTH ") != NULL)
+            {
+                readVars = sscanf(buffer, "DWIDTH %i", &fontDWidthX);
+                continue;
+            }
+
             // STARTCHAR
             if (strstr(buffer, "STARTCHAR") != NULL)
             {
@@ -3063,7 +3071,7 @@ static GlyphInfo *LoadFontDataBDF(const unsigned char *fileData, int dataSize, c
                 charBBh = 0;
                 charBBxoff0 = 0;
                 charBByoff0 = 0;
-                charDWidthX = 0;
+                charDWidthX = fontDWidthX; // Default if the character has no DWIDTH
                 charDWidthY = 0;
                 outGlyphPtr = NULL;
                 charBitmapStarted = false;

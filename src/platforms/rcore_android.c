@@ -284,7 +284,7 @@ static fpos_t android_seek(void *cookie, fpos_t offset, int whence);
 static int android_close(void *cookie);
 
 // WARNING: fopen() calls are intercepted via linker flag -Wl,--wrap=fopen: the linker renames
-// the original fopen -> __real_fopen and redirects all call sites to __wrap_fopen
+// the original fopen() maps to __real_fopen() and redirects all call sites to __wrap_fopen()
 // The flag MUST be applied at every final link step that needs wrapping;
 // it has no effect when only building a static archive (.a)
 //
@@ -348,6 +348,10 @@ void android_main(struct android_app *app)
             if (platform.source != NULL) platform.source->process(app, platform.source);
         }
     }
+
+    // NOTE: Reset global state in case the activity is relaunched in the same process
+    CORE = (CoreData){ 0 };
+    platform = (PlatformData){ 0 };
 }
 
 // NOTE: Add this to header (if apps really need it)
@@ -902,11 +906,12 @@ void PollInputEvents(void)
     int pollEvents = 0;
 
     // Poll Events (registered events) until TIMEOUT is reached which indicates there are no events left to poll
-    // NOTE: Activity is paused if not enabled (platform.appEnabled) and always run flag is not set (FLAG_WINDOW_ALWAYS_RUN)
-    while ((pollResult = ALooper_pollOnce((platform.appEnabled || FLAG_IS_SET(CORE.Window.flags, FLAG_WINDOW_ALWAYS_RUN))? 0 : -1, NULL, &pollEvents, ((void **)&platform.source)) > ALOOPER_POLL_TIMEOUT))
+    // NOTE: Activity is paused if not enabled (platform.appEnabled) and always run flag is not set (FLAG_WINDOW_ALWAYS_RUN),
+    // or while the EGL surface/context is detached awaiting APP_CMD_INIT_WINDOW rebind
+    while ((pollResult = ALooper_pollOnce(((platform.appEnabled || FLAG_IS_SET(CORE.Window.flags, FLAG_WINDOW_ALWAYS_RUN)) && !platform.contextRebindRequired)? 0 : -1, NULL, &pollEvents, ((void **)&platform.source))) > ALOOPER_POLL_TIMEOUT)
     {
         // Process this event
-        if (platform.source != NULL) platform.source->process(platform.app, platform.source);
+        if ((pollResult >= 0) && (platform.source != NULL)) platform.source->process(platform.app, platform.source);
 
         // NOTE: Allow closing the window in case a configuration change happened
         // The android_main function should be allowed to return to its caller in order for the
@@ -964,7 +969,7 @@ int InitPlatform(void)
     //----------------------------------------------------------------------------
 
     // Initialize App command system
-    // NOTE: On APP_CMD_INIT_WINDOW -> InitGraphicsDevice(), InitTimer(), LoadFontDefault()...
+    // NOTE: On APP_CMD_INIT_WINDOW: InitGraphicsDevice(), InitTimer(), LoadFontDefault()...
     //----------------------------------------------------------------------------
     platform.app->onAppCmd = AndroidCommandCallback;
     //----------------------------------------------------------------------------
@@ -988,14 +993,18 @@ int InitPlatform(void)
     // Wait for window to be initialized (display and context)
     while (!CORE.Window.ready)
     {
-        // Process events until TIMEOUT is reached, which indicates no more events queued
-        while ((pollResult = ALooper_pollOnce(0, NULL, &pollEvents, ((void **)&platform.source)) > ALOOPER_POLL_TIMEOUT))
+        // Block until Android lifecycle events arrive (window ready or activity destroyed)
+        if ((pollResult = ALooper_pollOnce(-1, NULL, &pollEvents, ((void **)&platform.source))) >= 0)
         {
             // Process this event
             if (platform.source != NULL) platform.source->process(platform.app, platform.source);
+        }
 
-            // NOTE: It's highly likely destroyRequested will never be non-zero at the start of the activity lifecycle
-            //if (platform.app->destroyRequested != 0) CORE.Window.shouldClose = true;
+        // NOTE: Activity can be destroyed before APP_CMD_INIT_WINDOW arrives (e.g. orientation/config change on wake)
+        if ((platform.app->destroyRequested != 0) || (pollResult == ALOOPER_POLL_ERROR))
+        {
+            CORE.Window.shouldClose = true;
+            return -1;
         }
     }
 
@@ -1029,7 +1038,7 @@ void ClosePlatform(void)
     }
 
     // NOTE: Reset global state in case the activity is being relaunched
-    if (platform.app->destroyRequested != 0)
+    if ((platform.app != NULL) && (platform.app->destroyRequested != 0))
     {
         CORE = (CoreData){ 0 };
         platform = (PlatformData){ 0 };
@@ -1114,9 +1123,9 @@ static int InitGraphicsDevice(void)
 
     // At this point render size vs screen size needs to be managed
     // NOTE: This function use and modify global module variables:
-    //  -> CORE.Window.screen.width/CORE.Window.screen.height
-    //  -> CORE.Window.render.width/CORE.Window.render.height
-    //  -> CORE.Window.screenScale
+    //  - CORE.Window.screen.width/CORE.Window.screen.height
+    //  - CORE.Window.render.width/CORE.Window.render.height
+    //  - CORE.Window.screenScale
     SetupFramebuffer(CORE.Window.display.width, CORE.Window.display.height);
 
     ANativeWindow_setBuffersGeometry(platform.app->window, CORE.Window.render.width, CORE.Window.render.height, displayFormat);

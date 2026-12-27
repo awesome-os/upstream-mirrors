@@ -12,7 +12,8 @@
 *       #define SUPPORT_FILEFORMAT_JPG      0
 *       #define SUPPORT_FILEFORMAT_GIF      1
 *       #define SUPPORT_FILEFORMAT_QOI      1
-*       #define SUPPORT_FILEFORMAT_PEP      1
+*       #define SUPPORT_FILEFORMAT_BNG      0
+*       #define SUPPORT_FILEFORMAT_PEP      0
 *       #define SUPPORT_FILEFORMAT_PSD      0
 *       #define SUPPORT_FILEFORMAT_HDR      0
 *       #define SUPPORT_FILEFORMAT_PIC      0
@@ -189,6 +190,10 @@
     #if defined(_MSC_VER)
         #pragma warning(pop)            // Disable MSVC warning suppression
     #endif
+#endif
+
+#if SUPPORT_FILEFORMAT_BNG
+    #include "external/bng_fast.h"
 #endif
 
 #if SUPPORT_FILEFORMAT_PEP
@@ -419,7 +424,6 @@ Image LoadImageAnimFromMemory(const char *fileType, const unsigned char *fileDat
 }
 
 // Load image from memory buffer, fileType refers to extension: i.e. ".png"
-// WARNING: File extension must be provided in lower-case
 Image LoadImageFromMemory(const char *fileType, const unsigned char *fileData, int dataSize)
 {
     Image image = { 0 };
@@ -460,20 +464,17 @@ Image LoadImageFromMemory(const char *fileType, const unsigned char *fileData, i
 #if defined(STBI_REQUIRED)
         // NOTE: Using stb_image to load images (Supports multiple image formats)
 
-        if (fileData != NULL)
+        int comp = 0;
+        image.data = stbi_load_from_memory(fileData, dataSize, &image.width, &image.height, &comp, 0);
+
+        if (image.data != NULL)
         {
-            int comp = 0;
-            image.data = stbi_load_from_memory(fileData, dataSize, &image.width, &image.height, &comp, 0);
+            image.mipmaps = 1;
 
-            if (image.data != NULL)
-            {
-                image.mipmaps = 1;
-
-                if (comp == 1) image.format = PIXELFORMAT_UNCOMPRESSED_GRAYSCALE;
-                else if (comp == 2) image.format = PIXELFORMAT_UNCOMPRESSED_GRAY_ALPHA;
-                else if (comp == 3) image.format = PIXELFORMAT_UNCOMPRESSED_R8G8B8;
-                else if (comp == 4) image.format = PIXELFORMAT_UNCOMPRESSED_R8G8B8A8;
-            }
+            if (comp == 1) image.format = PIXELFORMAT_UNCOMPRESSED_GRAYSCALE;
+            else if (comp == 2) image.format = PIXELFORMAT_UNCOMPRESSED_GRAY_ALPHA;
+            else if (comp == 3) image.format = PIXELFORMAT_UNCOMPRESSED_R8G8B8;
+            else if (comp == 4) image.format = PIXELFORMAT_UNCOMPRESSED_R8G8B8A8;
         }
 #endif
     }
@@ -481,22 +482,19 @@ Image LoadImageFromMemory(const char *fileType, const unsigned char *fileData, i
     else if ((strcmp(fileType, ".hdr") == 0) || (strcmp(fileType, ".HDR") == 0))
     {
 #if defined(STBI_REQUIRED)
-        if (fileData != NULL)
+        int comp = 0;
+        image.data = stbi_loadf_from_memory(fileData, dataSize, &image.width, &image.height, &comp, 0);
+
+        image.mipmaps = 1;
+
+        if (comp == 1) image.format = PIXELFORMAT_UNCOMPRESSED_R32;
+        else if (comp == 3) image.format = PIXELFORMAT_UNCOMPRESSED_R32G32B32;
+        else if (comp == 4) image.format = PIXELFORMAT_UNCOMPRESSED_R32G32B32A32;
+        else
         {
-            int comp = 0;
-            image.data = stbi_loadf_from_memory(fileData, dataSize, &image.width, &image.height, &comp, 0);
-
-            image.mipmaps = 1;
-
-            if (comp == 1) image.format = PIXELFORMAT_UNCOMPRESSED_R32;
-            else if (comp == 3) image.format = PIXELFORMAT_UNCOMPRESSED_R32G32B32;
-            else if (comp == 4) image.format = PIXELFORMAT_UNCOMPRESSED_R32G32B32A32;
-            else
-            {
-                TRACELOG(LOG_WARNING, "IMAGE: HDR file format not supported");
-                UnloadImage(image);
-                image = (Image){ 0 };
-            }
+            TRACELOG(LOG_WARNING, "IMAGE: HDR file format not supported");
+            UnloadImage(image);
+            image = (Image){ 0 };
         }
 #endif
     }
@@ -504,39 +502,72 @@ Image LoadImageFromMemory(const char *fileType, const unsigned char *fileData, i
 #if SUPPORT_FILEFORMAT_QOI
     else if ((strcmp(fileType, ".qoi") == 0) || (strcmp(fileType, ".QOI") == 0))
     {
-        if (fileData != NULL)
+        qoi_desc desc = { 0 };
+        image.data = qoi_decode(fileData, dataSize, &desc, 0);   // NOTE: Using channels from file data
+        image.width = desc.width;
+        image.height = desc.height;
+        image.format = (desc.channels == 4)? PIXELFORMAT_UNCOMPRESSED_R8G8B8A8 : PIXELFORMAT_UNCOMPRESSED_R8G8B8;
+        image.mipmaps = 1;
+    }
+#endif
+#if SUPPORT_FILEFORMAT_BNG
+    else if ((strcmp(fileType, ".bng") == 0) || (strcmp(fileType, ".BNG") == 0))
+    {
+        int width = 0;
+        int height = 0;
+
+        // Read BNG file data header info, make sure it's valid
+        if (bng_info(fileData, dataSize, &width, &height))
         {
-            qoi_desc desc = { 0 };
-            image.data = qoi_decode(fileData, dataSize, &desc, 0);   // NOTE: Using channels from file data
-            image.width = desc.width;
-            image.height = desc.height;
-            image.format = (desc.channels == 4)? PIXELFORMAT_UNCOMPRESSED_R8G8B8A8 : PIXELFORMAT_UNCOMPRESSED_R8G8B8;
-            image.mipmaps = 1;
+            unsigned int pixelSizeCap = width*height*4;
+            unsigned int scratchSize = bng_decode_scratch(width, height);
+
+            image.data = RL_CALLOC(pixelSizeCap, 1);
+            void *scratch = RL_CALLOC(scratchSize, 1);
+
+            int success = bng_decode(fileData, dataSize, image.data, width*4, pixelSizeCap, scratch, scratchSize);
+            
+            if (success == 1)
+            {
+                // BNG image data is retrieved as BGRA, channels need to be swapped to RGBA
+                unsigned int pixelCount = width*height;
+                for (unsigned int i = 0; i < pixelCount; i++)
+                {
+                    unsigned char r = ((unsigned char *)image.data)[i*4 + 0];
+                    ((unsigned char *)image.data)[i*4 + 0] = ((unsigned char *)image.data)[i*4 + 2];
+                    ((unsigned char *)image.data)[i*4 + 2] = r;
+                }
+                
+                image.width = width;
+                image.height = height;
+                image.format = PIXELFORMAT_UNCOMPRESSED_R8G8B8A8;
+                image.mipmaps = 1;
+            }
+            
+            RL_FREE(scratch);
         }
+        else TRACELOG(LOG_WARNING, "IMAGE: BNG file info can not be retrieved or not a valid file");
     }
 #endif
 #if SUPPORT_FILEFORMAT_PEP
     else if ((strcmp(fileType, ".pep") == 0) || (strcmp(fileType, ".PEP") == 0))
     {
-        if (fileData != NULL)
-        {
-            // Deserialize file data into pep structure
-            pep p = pep_deserialize(fileData, dataSize);
+        // Deserialize file data into pep structure
+        pep p = pep_deserialize(fileData, dataSize);
 
-            // Decompress pep data for image struct
-            // Decompression options:
-            //  - First color transparent, 3rd parameter: 1
-            //  - Premultiply alpha on loading, 4th parameter: 1
-            unsigned int *pepData = pep_decompress(&p, pep_rgba, 1, 1);
+        // Decompress pep data for image struct
+        // Decompression options:
+        //  - First color transparent, 3rd parameter: 1
+        //  - Premultiply alpha on loading, 4th parameter: 1
+        unsigned int *pepData = pep_decompress(&p, pep_rgba, 1, 1);
 
-            image.data = pepData;
-            image.width = p.width;
-            image.height = p.height;
-            image.format = PIXELFORMAT_UNCOMPRESSED_R8G8B8A8;
-            image.mipmaps = 1;
+        image.data = pepData;
+        image.width = p.width;
+        image.height = p.height;
+        image.format = PIXELFORMAT_UNCOMPRESSED_R8G8B8A8;
+        image.mipmaps = 1;
 
-            pep_free(&p);
-        }
+        pep_free(&p);
     }
 #endif
 #if SUPPORT_FILEFORMAT_DDS
@@ -670,6 +701,7 @@ bool ExportImage(Image image, const char *fileName)
     else if (image.format == PIXELFORMAT_UNCOMPRESSED_R8G8B8A8) channels = 4;
     else
     {
+        // Pixel formats: R5G6B5, R5G5B5A1, R4G4B4A4, 16bpc, 32bpc
         // NOTE: Getting Color array as RGBA unsigned char values
         imgData = (unsigned char *)LoadImageColors(image);
         allocatedData = true;
@@ -710,9 +742,46 @@ bool ExportImage(Image image, const char *fileName)
             desc.height = image.height;
             desc.channels = channels;
             desc.colorspace = QOI_SRGB;
+            
+            int qoiDataSize = 0;
+            void *qoiData = qoi_encode(imgData, &desc, &qoiDataSize);
 
-            result = qoi_write(fileName, imgData, &desc);
+            result = SaveFileData(fileName, qoiData, qoiDataSize);
+            
+            RL_FREE(qoiData);
         }
+    }
+#endif
+#if SUPPORT_FILEFORMAT_BNG
+    else if (IsFileExtension(fileName, ".bng"))
+    {
+        // Allocate BNG output data and scratch buffers
+        unsigned int bngSizeCap = BNG_MAX_ENCODED(image.width, image.height);
+        unsigned int scratchSize = bng_encode_scratch(image.width, image.height);
+
+        unsigned char *bngData = (unsigned char *)RL_CALLOC(bngSizeCap, 1);
+        void *scratch = RL_CALLOC(scratchSize, 1);
+        
+        // BNG expects image input data as BGRA 32bit, input image data requires processing
+        Image imCopy = ImageCopy(image);
+        ImageFormat(&imCopy, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8);
+        
+        // Convert RGBA image data to BGRA swapping channels
+        unsigned int pixelCount = imCopy.width*imCopy.height;
+        for (unsigned int i = 0; i < pixelCount; i++)
+        {
+            unsigned char r = ((unsigned char *)imCopy.data)[i*4 + 0];
+            ((unsigned char *)imCopy.data)[i*4 + 0] = ((unsigned char *)imCopy.data)[i*4 + 2];
+            ((unsigned char *)imCopy.data)[i*4 + 2] = r;
+        }
+        
+        unsigned int bngDataSize = bng_encode(imCopy.data, imCopy.width, imCopy.height, imCopy.width*4, bngData, bngSizeCap, scratch, scratchSize);
+        
+        if (bngDataSize > 0) result = SaveFileData(fileName, bngData, bngDataSize);
+        
+        UnloadImage(imCopy);
+        RL_FREE(bngData);
+        RL_FREE(scratch);
     }
 #endif
 #if SUPPORT_FILEFORMAT_PEP
@@ -737,7 +806,12 @@ bool ExportImage(Image image, const char *fileName)
 #if SUPPORT_FILEFORMAT_KTX
     else if (IsFileExtension(fileName, ".ktx"))
     {
-        result = rl_save_ktx(fileName, image.data, image.width, image.height, image.format, image.mipmaps);
+        int ktxFileDataSize = 0;
+        unsigned char *ktxFileData = rl_save_ktx_to_memory(image.data, image.width, image.height, image.format, image.mipmaps, &ktxFileDataSize);
+        
+        result = SaveFileData(fileName, ktxFileData, ktxFileDataSize);
+
+        RL_FREE(ktxFileData);
     }
 #endif
     else if (IsFileExtension(fileName, ".raw"))
@@ -1599,8 +1673,7 @@ Image ImageTextEx(Font font, const char *text, float fontSize, float spacing, Co
                     rec, (Vector2){ 0 }, 0.0f, tint);
             }
 
-            if (font.glyphs[index].advanceX == 0) textOffsetX += (int)(font.recs[index].width + spacing);
-            else textOffsetX += font.glyphs[index].advanceX + (int)spacing;
+            textOffsetX += font.glyphs[index].advanceX + (int)spacing;
         }
 
         i += codepointByteCount;   // Move text bytes counter to next codepoint
@@ -1893,7 +1966,7 @@ void ImageResize(Image *image, int newWidth, int newHeight)
 void ImageResizeCanvas(Image *image, int newWidth, int newHeight, int offsetX, int offsetY, Color fill)
 {
     // Security check to avoid program crash
-    if ((image->data == NULL) || (image->width == 0) || (image->height == 0)) return;
+    if ((image->data == NULL) || (image->width == 0) || (image->height == 0) || (newWidth <= 0) || (newHeight <= 0)) return;
 
     if (image->mipmaps > 1) TRACELOG(LOG_WARNING, "Image manipulation only applied to base mipmap level");
     if (image->format >= PIXELFORMAT_COMPRESSED_DXT1_RGB) TRACELOG(LOG_WARNING, "Image manipulation not supported for compressed formats");
@@ -1935,9 +2008,10 @@ void ImageResizeCanvas(Image *image, int newWidth, int newHeight, int offsetX, i
         for (int y = 1; y < newHeight; y++) memcpy(resizedData + y*newWidth*bytesPerPixel, resizedData, newWidth*bytesPerPixel);
 
         // Copy old image to resized canvas
+        // NOTE: Nothing to copy if the image ends up fully outside the canvas
         int dstOffsetSize = ((int)dstPos.y*newWidth + (int)dstPos.x)*bytesPerPixel;
 
-        for (int y = 0; y < (int)srcRec.height; y++)
+        for (int y = 0; (srcRec.width > 0) && (y < (int)srcRec.height); y++)
         {
             memcpy(resizedData + dstOffsetSize, ((unsigned char *)image->data) + ((y + (int)srcRec.y)*image->width + (int)srcRec.x)*bytesPerPixel, (int)srcRec.width*bytesPerPixel);
             dstOffsetSize += (newWidth*bytesPerPixel);
@@ -1967,7 +2041,7 @@ void ImageToPOT(Image *image, Color fill)
 }
 
 // Crop image depending on alpha value
-// NOTE: Threshold is defined as a percentage: 0.0f -> 1.0f
+// NOTE: Threshold is defined as a percentage: 0.0f to 1.0f
 void ImageAlphaCrop(Image *image, float threshold)
 {
     // Security check to avoid program crash
@@ -2201,9 +2275,10 @@ void ImageBlurGaussian(Image *image, int blurSize)
             float avgG = 0.0f;
             float avgB = 0.0f;
             float avgAlpha = 0.0f;
-            int convolutionSize = blurSize;
+            // NOTE: Initial window can not go past the end of the row
+            int convolutionSize = (blurSize < image->width)? blurSize : image->width;
 
-            for (int i = 0; i < blurSize; i++)
+            for (int i = 0; i < convolutionSize; i++)
             {
                 avgR += pixelsCopy1[row*image->width + i].x;
                 avgG += pixelsCopy1[row*image->width + i].y;
@@ -2245,9 +2320,10 @@ void ImageBlurGaussian(Image *image, int blurSize)
             float avgG = 0.0f;
             float avgB = 0.0f;
             float avgAlpha = 0.0f;
-            int convolutionSize = blurSize;
+            // NOTE: Initial window can not go past the end of the column
+            int convolutionSize = (blurSize < image->height)? blurSize : image->height;
 
-            for (int i = 0; i < blurSize; i++)
+            for (int i = 0; i < convolutionSize; i++)
             {
                 avgR += pixelsCopy2[i*image->width + col].x;
                 avgG += pixelsCopy2[i*image->width + col].y;
@@ -3205,7 +3281,7 @@ void UnloadImagePalette(Color *colors)
 }
 
 // Get image alpha border rectangle
-// NOTE: Threshold is defined as a percentage: 0.0f -> 1.0f
+// NOTE: Threshold is defined as a percentage: 0.0f to 1.0f
 Rectangle GetImageAlphaBorder(Image image, float threshold)
 {
     Rectangle crop = { 0 };
@@ -3400,12 +3476,23 @@ void ImageClearBackground(Image *dst, Color color)
 
 // Draw pixel within an image
 // NOTE: Compressed image formats not supported
-// TODO: Consider alpha blending? Currently just using src alpha
 void ImageDrawPixel(Image *dst, int x, int y, Color color)
 {
     // Security check to avoid program crash
-    if ((dst->data == NULL) || (x < 0) || (x >= dst->width) || (y < 0) || (y >= dst->height)) return;
+    if ((dst->data == NULL) || (x < 0) || (x >= dst->width) || (y < 0) || (y >= dst->height) || (color.a == 0)) return;
 
+    int strideDst = GetPixelDataSize(dst->width, 1, dst->format);
+    int bytesPerPixelDst = strideDst/(dst->width);
+    unsigned char *pDst = (unsigned char *)dst->data + (y*dst->width + x)*bytesPerPixelDst;
+    Color colDst = GetPixelColor(pDst, dst->format);
+    Color colBlend = color;
+
+    // NOTE: Only compute alpha blending if source has alpha to blend
+    if (color.a != 255) colBlend = ColorAlphaBlend(colDst, color, WHITE);
+
+    SetPixelColor(pDst, colBlend, dst->format);
+
+/*
     switch (dst->format)
     {
         case PIXELFORMAT_UNCOMPRESSED_GRAYSCALE:
@@ -3538,6 +3625,7 @@ void ImageDrawPixel(Image *dst, int x, int y, Color color)
         } break;
         default: break;
     }
+*/
 }
 
 // Draw pixel within an image (Vector version)
@@ -4236,7 +4324,7 @@ void ImageDrawImagePro(Image *dst, Image src, Rectangle srcRec, Rectangle dstRec
     if (srcRec.y < 0) { srcRec.height += srcRec.y; srcRec.y = 0; }
     if ((srcRec.x + srcRec.width) > src.width) srcRec.width = src.width - srcRec.x;
     if ((srcRec.y + srcRec.height) > src.height) srcRec.height = src.height - srcRec.y;
-    
+
     // NOTE: Destination rectangle limits are checked independently on each rotated/unrotated draw path
 
     // Check if source rectangle needs to be resized to destination rectangle
@@ -5678,8 +5766,22 @@ Color GetPixelColor(const void *srcPtr, int format)
 
     switch (format)
     {
-        case PIXELFORMAT_UNCOMPRESSED_GRAYSCALE: color = (Color){ ((unsigned char *)srcPtr)[0], ((unsigned char *)srcPtr)[0], ((unsigned char *)srcPtr)[0], 255 }; break;
-        case PIXELFORMAT_UNCOMPRESSED_GRAY_ALPHA: color = (Color){ ((unsigned char *)srcPtr)[0], ((unsigned char *)srcPtr)[0], ((unsigned char *)srcPtr)[0], ((unsigned char *)srcPtr)[1] }; break;
+        case PIXELFORMAT_UNCOMPRESSED_GRAYSCALE:
+        {
+            color.r = ((unsigned char *)srcPtr)[0];
+            color.g = ((unsigned char *)srcPtr)[0];
+            color.b = ((unsigned char *)srcPtr)[0];
+            color.a = 255;
+
+        } break;
+        case PIXELFORMAT_UNCOMPRESSED_GRAY_ALPHA:
+        {
+            color.r = ((unsigned char *)srcPtr)[0];
+            color.g = ((unsigned char *)srcPtr)[0];
+            color.b = ((unsigned char *)srcPtr)[0];
+            color.a = ((unsigned char *)srcPtr)[1];
+
+        }; break;
         case PIXELFORMAT_UNCOMPRESSED_R5G6B5:
         {
             color.r = (unsigned char)((((unsigned short *)srcPtr)[0] >> 11)*255/31);
@@ -5704,8 +5806,22 @@ Color GetPixelColor(const void *srcPtr, int format)
             color.a = (unsigned char)((((unsigned short *)srcPtr)[0] & 0b0000000000001111)*255/15);
 
         } break;
-        case PIXELFORMAT_UNCOMPRESSED_R8G8B8A8: color = (Color){ ((unsigned char *)srcPtr)[0], ((unsigned char *)srcPtr)[1], ((unsigned char *)srcPtr)[2], ((unsigned char *)srcPtr)[3] }; break;
-        case PIXELFORMAT_UNCOMPRESSED_R8G8B8: color = (Color){ ((unsigned char *)srcPtr)[0], ((unsigned char *)srcPtr)[1], ((unsigned char *)srcPtr)[2], 255 }; break;
+        case PIXELFORMAT_UNCOMPRESSED_R8G8B8A8:
+        {
+            color.r = ((unsigned char *)srcPtr)[0];
+            color.g = ((unsigned char *)srcPtr)[1];
+            color.b = ((unsigned char *)srcPtr)[2];
+            color.a = ((unsigned char *)srcPtr)[3];
+
+        } break;
+        case PIXELFORMAT_UNCOMPRESSED_R8G8B8:
+        {
+            color.r = ((unsigned char *)srcPtr)[0];
+            color.g = ((unsigned char *)srcPtr)[1];
+            color.b = ((unsigned char *)srcPtr)[2];
+            color.a = 255;
+
+        } break;
         case PIXELFORMAT_UNCOMPRESSED_R32:
         {
             // NOTE: Pixel normalized float value is converted to [0..255]
@@ -5817,7 +5933,7 @@ void SetPixelColor(void *dstPtr, Color color, int format)
         } break;
         case PIXELFORMAT_UNCOMPRESSED_R4G4B4A4:
         {
-            // NOTE: Calculate R5G5B5A1 equivalent color
+            // NOTE: Calculate R4G4B4A4 equivalent color
             Vector4 coln = { (float)color.r/255.0f, (float)color.g/255.0f, (float)color.b/255.0f, (float)color.a/255.0f };
 
             unsigned char r = (unsigned char)(round(coln.x*15.0f));
@@ -5841,6 +5957,64 @@ void SetPixelColor(void *dstPtr, Color color, int format)
             ((unsigned char *)dstPtr)[1] = color.g;
             ((unsigned char *)dstPtr)[2] = color.b;
             ((unsigned char *)dstPtr)[3] = color.a;
+
+        } break;
+        case PIXELFORMAT_UNCOMPRESSED_R32:
+        {
+            // NOTE: Normalize color to float value [0.0f..1.0f]
+            Vector4 coln = { (float)color.r/255.0f, (float)color.g/255.0f, (float)color.b/255.0f, (float)color.a/255.0f };
+
+            ((float *)dstPtr)[0] = coln.x;
+
+        } break;
+        case PIXELFORMAT_UNCOMPRESSED_R32G32B32:
+        {
+            // NOTE: Normalize color to float value [0.0f..1.0f]
+            Vector4 coln = { (float)color.r/255.0f, (float)color.g/255.0f, (float)color.b/255.0f, (float)color.a/255.0f };
+
+            ((float *)dstPtr)[0] = coln.x;
+            ((float *)dstPtr)[1] = coln.y;
+            ((float *)dstPtr)[2] = coln.z;
+
+        } break;
+        case PIXELFORMAT_UNCOMPRESSED_R32G32B32A32:
+        {
+            // NOTE: Normalize color to float value [0.0f..1.0f]
+            Vector4 coln = { (float)color.r/255.0f, (float)color.g/255.0f, (float)color.b/255.0f, (float)color.a/255.0f };
+
+            ((float *)dstPtr)[0] = coln.x;
+            ((float *)dstPtr)[1] = coln.y;
+            ((float *)dstPtr)[2] = coln.z;
+            ((float *)dstPtr)[3] = coln.w;
+
+        } break;
+        case PIXELFORMAT_UNCOMPRESSED_R16:
+        {
+            // NOTE: Normalize color to float value [0.0f..1.0f]
+            Vector4 coln = { (float)color.r/255.0f, (float)color.g/255.0f, (float)color.b/255.0f, (float)color.a/255.0f };
+
+            ((unsigned short *)dstPtr)[0] = FloatToHalf(coln.x);
+
+        } break;
+        case PIXELFORMAT_UNCOMPRESSED_R16G16B16:
+        {
+            // NOTE: Normalize color to float value [0.0f..1.0f]
+            Vector4 coln = { (float)color.r/255.0f, (float)color.g/255.0f, (float)color.b/255.0f, (float)color.a/255.0f };
+
+            ((unsigned short *)dstPtr)[0] = FloatToHalf(coln.x);
+            ((unsigned short *)dstPtr)[1] = FloatToHalf(coln.y);
+            ((unsigned short *)dstPtr)[2] = FloatToHalf(coln.z);
+
+        } break;
+        case PIXELFORMAT_UNCOMPRESSED_R16G16B16A16:
+        {
+            // NOTE: Normalize color to float value [0.0f..1.0f]
+            Vector4 coln = { (float)color.r/255.0f, (float)color.g/255.0f, (float)color.b/255.0f, (float)color.a/255.0f };
+
+            ((unsigned short *)dstPtr)[0] = FloatToHalf(coln.x);
+            ((unsigned short *)dstPtr)[1] = FloatToHalf(coln.y);
+            ((unsigned short *)dstPtr)[2] = FloatToHalf(coln.z);
+            ((unsigned short *)dstPtr)[3] = FloatToHalf(coln.w);
 
         } break;
         default: break;
