@@ -27,6 +27,7 @@
 #include <openssl/ecdh.h>
 #include <openssl/err.h>
 #include <openssl/evp.h>
+#include <openssl/hkdf.h>
 #include <openssl/hmac.h>
 #include <openssl/md4.h>
 #include <openssl/md5.h>
@@ -1072,6 +1073,55 @@ TEST_P(HMACServiceIndicatorTest, HMACTest) {
             Bytes(mac.data(), mac_len));
 }
 
+TEST(ServiceIndicatorTest, HMACKeyLength) {
+  const uint8_t kKey[32] = {0};
+  uint8_t mac[EVP_MAX_MD_SIZE];
+  unsigned mac_len;
+  FIPSStatus approved = FIPSStatus::NOT_APPROVED;
+
+  for (const size_t key_len : {0, 13, 14, 32}) {
+    SCOPED_TRACE(key_len);
+    const FIPSStatus expected =
+        key_len >= 14 ? FIPSStatus::APPROVED : FIPSStatus::NOT_APPROVED;
+
+    ASSERT_TRUE(CALL_SERVICE_AND_CHECK_APPROVED(
+        approved, HMAC(EVP_sha256(), kKey, key_len, kPlaintext,
+                       sizeof(kPlaintext), mac, &mac_len)));
+    EXPECT_EQ(approved, expected);
+
+    ScopedHMAC_CTX ctx;
+    ASSERT_TRUE(HMAC_Init_ex(ctx.get(), kKey, key_len, EVP_sha256(), nullptr));
+    ASSERT_TRUE(HMAC_Update(ctx.get(), kPlaintext, sizeof(kPlaintext)));
+
+    ScopedHMAC_CTX copy;
+    ASSERT_TRUE(HMAC_CTX_copy_ex(copy.get(), ctx.get()));
+
+    ASSERT_TRUE(CALL_SERVICE_AND_CHECK_APPROVED(
+        approved, HMAC_Final(ctx.get(), mac, &mac_len)));
+    EXPECT_EQ(approved, expected);
+
+    ASSERT_TRUE(CALL_SERVICE_AND_CHECK_APPROVED(
+        approved, HMAC_Final(copy.get(), mac, &mac_len)));
+    EXPECT_EQ(approved, expected);
+
+    // Reusing the key must preserve its length check.
+    ASSERT_TRUE(HMAC_Init_ex(ctx.get(), nullptr, 0, nullptr, nullptr));
+    ASSERT_TRUE(HMAC_Update(ctx.get(), kPlaintext, sizeof(kPlaintext)));
+    ASSERT_TRUE(CALL_SERVICE_AND_CHECK_APPROVED(
+        approved, HMAC_Final(ctx.get(), mac, &mac_len)));
+    EXPECT_EQ(approved, expected);
+  }
+
+  // Changing the digest with a NULL key re-keys with an empty key.
+  ScopedHMAC_CTX ctx;
+  ASSERT_TRUE(HMAC_Init_ex(ctx.get(), kKey, 14, EVP_sha256(), nullptr));
+  ASSERT_TRUE(HMAC_Init_ex(ctx.get(), nullptr, 0, EVP_sha384(), nullptr));
+  ASSERT_TRUE(HMAC_Update(ctx.get(), kPlaintext, sizeof(kPlaintext)));
+  ASSERT_TRUE(CALL_SERVICE_AND_CHECK_APPROVED(
+      approved, HMAC_Final(ctx.get(), mac, &mac_len)));
+  EXPECT_EQ(approved, FIPSStatus::NOT_APPROVED);
+}
+
 // RSA tests are not parameterized with the `kRSATestVectors` as key
 // generation for RSA is time consuming.
 TEST(ServiceIndicatorTest, RSAKeyGen) {
@@ -1913,16 +1963,87 @@ TEST_P(KDF_ServiceIndicatorTest, TLS13KDF) {
   EXPECT_EQ(approved, test.expect_approved);
 }
 
+TEST(ServiceIndicatorTest, KDFSecretLength) {
+  const uint8_t kSecret[32] = {0};
+  const uint8_t kSalt[32] = {1};
+  uint8_t output[32];
+  size_t prk_len;
+  FIPSStatus approved = FIPSStatus::NOT_APPROVED;
+
+  for (const size_t secret_len : {0, 13, 14, 32}) {
+    SCOPED_TRACE(secret_len);
+    const FIPSStatus expected =
+        secret_len >= 14 ? FIPSStatus::APPROVED : FIPSStatus::NOT_APPROVED;
+
+    ASSERT_TRUE(CALL_SERVICE_AND_CHECK_APPROVED(
+        approved, HKDF(output, sizeof(output), EVP_sha256(), kSecret,
+                       secret_len, nullptr, 0, nullptr, 0)));
+    EXPECT_EQ(approved, expected);
+
+    ASSERT_TRUE(CALL_SERVICE_AND_CHECK_APPROVED(
+        approved, HKDF(output, sizeof(output), EVP_sha256(), kSecret,
+                       secret_len, kSalt, sizeof(kSalt), nullptr, 0)));
+    EXPECT_EQ(approved, expected);
+
+    ASSERT_TRUE(CALL_SERVICE_AND_CHECK_APPROVED(
+        approved, HKDF_extract(output, &prk_len, EVP_sha256(), kSecret,
+                               secret_len, nullptr, 0)));
+    EXPECT_EQ(approved, expected);
+
+    ASSERT_TRUE(CALL_SERVICE_AND_CHECK_APPROVED(
+        approved, HKDF_extract(output, &prk_len, EVP_sha256(), kSecret,
+                               secret_len, kSalt, sizeof(kSalt))));
+    EXPECT_EQ(approved, expected);
+
+    ASSERT_TRUE(CALL_SERVICE_AND_CHECK_APPROVED(
+        approved,
+        CRYPTO_tls1_prf(EVP_sha256(), output, sizeof(output), kSecret,
+                        secret_len, kTLSLabel, sizeof(kTLSLabel), kTLSSeed1,
+                        sizeof(kTLSSeed1), kTLSSeed2, sizeof(kTLSSeed2))));
+    EXPECT_EQ(approved, expected);
+
+    ASSERT_TRUE(CALL_SERVICE_AND_CHECK_APPROVED(
+        approved, CRYPTO_tls13_hkdf_expand_label(
+                      output, sizeof(output), EVP_sha256(), kSecret, secret_len,
+                      /*label=*/kTLSSeed1, sizeof(kTLSSeed1),
+                      /*hash=*/kTLSSeed2, sizeof(kTLSSeed2))));
+    EXPECT_EQ(approved, expected);
+  }
+
+  // Short outputs remain approved for TLS 1.3 (e.g. a 12-byte IV).
+  ASSERT_TRUE(CALL_SERVICE_AND_CHECK_APPROVED(
+      approved, CRYPTO_tls13_hkdf_expand_label(
+                    output, 12, EVP_sha256(), kSecret, 14, /*label=*/kTLSSeed1,
+                    sizeof(kTLSSeed1), /*hash=*/kTLSSeed2, sizeof(kTLSSeed2))));
+  EXPECT_EQ(approved, FIPSStatus::APPROVED);
+
+  // RFC 5869 section 2.3 requires a PRK of at least HashLen bytes.
+  for (const size_t len : {0, 13, 14, 31, 32}) {
+    SCOPED_TRACE(len);
+    const FIPSStatus expected = len >= SHA256_DIGEST_LENGTH
+                                    ? FIPSStatus::APPROVED
+                                    : FIPSStatus::NOT_APPROVED;
+    ASSERT_TRUE(CALL_SERVICE_AND_CHECK_APPROVED(
+        approved, HKDF_expand(output, sizeof(output), EVP_sha256(), kSecret,
+                              len, nullptr, 0)));
+    EXPECT_EQ(approved, expected);
+  }
+
+  ASSERT_TRUE(CALL_SERVICE_AND_CHECK_APPROVED(
+      approved, HKDF_expand(output, 0, EVP_sha256(), kSecret, sizeof(kSecret),
+                            nullptr, 0)));
+  EXPECT_EQ(approved, FIPSStatus::NOT_APPROVED);
+}
+
 TEST(ServiceIndicatorTest, CMAC) {
   FIPSStatus approved = FIPSStatus::NOT_APPROVED;
 
   UniquePtr<CMAC_CTX> ctx(CMAC_CTX_new());
   ASSERT_TRUE(ctx);
 
-  // Test running the CMAC interfaces one by one directly, and check
-  // `CMAC_Final` for approval at the end. `CMAC_Init` and `CMAC_Update`
-  // should not be approved, because the functions do not indicate that a
-  // service has been fully completed yet.
+  // CMAC is not CAVP-validated (it is marked `acvptoolTestOnly` in
+  // modulewrapper.cc), so none of the CMAC interfaces should report as
+  // approved, and the underlying AES-CBC calls must not update the indicator.
   ASSERT_TRUE(CALL_SERVICE_AND_CHECK_APPROVED(
       approved, CMAC_Init(ctx.get(), kAESKey, sizeof(kAESKey),
                           EVP_aes_128_cbc(), nullptr)));
@@ -1941,25 +2062,27 @@ TEST(ServiceIndicatorTest, CMAC) {
 
   ASSERT_TRUE(CALL_SERVICE_AND_CHECK_APPROVED(
       approved, CMAC_Final(ctx.get(), mac, &out_len)));
-  EXPECT_EQ(approved, FIPSStatus::APPROVED);
+  EXPECT_EQ(approved, FIPSStatus::NOT_APPROVED);
   EXPECT_EQ(Bytes(kAESCMACOutput), Bytes(mac));
 
-  // Test using the one-shot API for approval.
+  // Test the one-shot API with both supported key sizes.
   ASSERT_TRUE(CALL_SERVICE_AND_CHECK_APPROVED(
       approved,
       AES_CMAC(mac, kAESKey, sizeof(kAESKey), kPlaintext, sizeof(kPlaintext))));
   EXPECT_EQ(Bytes(kAESCMACOutput), Bytes(mac));
-  EXPECT_EQ(approved, FIPSStatus::APPROVED);
+  EXPECT_EQ(approved, FIPSStatus::NOT_APPROVED);
+  ASSERT_TRUE(CALL_SERVICE_AND_CHECK_APPROVED(
+      approved, AES_CMAC(mac, kAESKey_256, sizeof(kAESKey_256), kPlaintext,
+                         sizeof(kPlaintext))));
+  EXPECT_EQ(approved, FIPSStatus::NOT_APPROVED);
 
-  // Only AES-128 and AES-256 CMAC are approved.
   const struct {
     const EVP_CIPHER *cipher;
     Span<const uint8_t> key;
-    FIPSStatus expect_approved;
   } kCiphers[] = {
-      {EVP_aes_256_cbc(), kAESKey_256, FIPSStatus::APPROVED},
-      {EVP_aes_192_cbc(), kAESKey_192, FIPSStatus::NOT_APPROVED},
-      {EVP_des_ede3_cbc(), kAESKey_192, FIPSStatus::NOT_APPROVED},
+      {EVP_aes_256_cbc(), kAESKey_256},
+      {EVP_aes_192_cbc(), kAESKey_192},
+      {EVP_des_ede3_cbc(), kAESKey_192},
   };
   for (const auto &t : kCiphers) {
     SCOPED_TRACE(EVP_CIPHER_nid(t.cipher));
@@ -1968,7 +2091,7 @@ TEST(ServiceIndicatorTest, CMAC) {
     ASSERT_TRUE(CMAC_Update(ctx.get(), kPlaintext, sizeof(kPlaintext)));
     ASSERT_TRUE(CALL_SERVICE_AND_CHECK_APPROVED(
         approved, CMAC_Final(ctx.get(), mac, &out_len)));
-    EXPECT_EQ(approved, t.expect_approved);
+    EXPECT_EQ(approved, FIPSStatus::NOT_APPROVED);
   }
 }
 

@@ -62,14 +62,13 @@ void FIPS_service_indicator_unlock_state();
 
 void AEAD_GCM_verify_service_indicator(const EVP_AEAD_CTX *ctx);
 void AEAD_CCM_verify_service_indicator(const EVP_AEAD_CTX *ctx);
-void CMAC_verify_service_indicator(const EVP_CIPHER_CTX *ctx);
 void EC_KEY_keygen_verify_service_indicator(const EC_KEY *eckey);
 void ECDH_verify_service_indicator(const EC_KEY *ec_key);
 void EVP_Cipher_verify_service_indicator(const EVP_CIPHER_CTX *ctx);
 void EVP_DigestSign_verify_service_indicator(const EVP_MD_CTX *ctx);
 void EVP_DigestVerify_verify_service_indicator(const EVP_MD_CTX *ctx);
-void HMAC_verify_service_indicator(const EVP_MD *evp_md);
-void TLSKDF_verify_service_indicator(const EVP_MD *dgst);
+void HMAC_verify_service_indicator(const EVP_MD *evp_md, size_t key_len);
+void TLSKDF_verify_service_indicator(const EVP_MD *dgst, size_t secret_len);
 
 #else
 
@@ -84,9 +83,6 @@ inline void AEAD_GCM_verify_service_indicator(
 
 inline void AEAD_CCM_verify_service_indicator(
     [[maybe_unused]] const EVP_AEAD_CTX *ctx) {}
-
-inline void CMAC_verify_service_indicator(
-    [[maybe_unused]] const EVP_CIPHER_CTX *ctx) {}
 
 inline void EC_KEY_keygen_verify_service_indicator(
     [[maybe_unused]] const EC_KEY *eckey) {}
@@ -103,11 +99,11 @@ inline void EVP_DigestSign_verify_service_indicator(
 inline void EVP_DigestVerify_verify_service_indicator(
     [[maybe_unused]] const EVP_MD_CTX *ctx) {}
 
-inline void HMAC_verify_service_indicator(
-    [[maybe_unused]] const EVP_MD *evp_md) {}
+inline void HMAC_verify_service_indicator([[maybe_unused]] const EVP_MD *evp_md,
+                                          [[maybe_unused]] size_t key_len) {}
 
 inline void TLSKDF_verify_service_indicator(
-    [[maybe_unused]] const EVP_MD *dgst) {}
+    [[maybe_unused]] const EVP_MD *dgst, [[maybe_unused]] size_t secret_len) {}
 
 #endif  // BORINGSSL_FIPS
 

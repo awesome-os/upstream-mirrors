@@ -251,16 +251,6 @@ err:
   ERR_clear_error();
 }
 
-void bssl::CMAC_verify_service_indicator(const EVP_CIPHER_CTX *ctx) {
-  // Only AES-128 and AES-256 are tested with ACVP for CMAC.
-  switch (EVP_CIPHER_CTX_nid(ctx)) {
-    case NID_aes_128_cbc:
-    case NID_aes_256_cbc:
-      FIPS_service_indicator_update_state();
-      break;
-  }
-}
-
 void bssl::EC_KEY_keygen_verify_service_indicator(const EC_KEY *eckey) {
   if (is_ec_fips_approved(EC_GROUP_get_curve_name(EC_KEY_get0_group(eckey)))) {
     FIPS_service_indicator_update_state();
@@ -300,7 +290,12 @@ void bssl::EVP_DigestSign_verify_service_indicator(const EVP_MD_CTX *ctx) {
                                              is_md_fips_approved_for_signing);
 }
 
-void bssl::HMAC_verify_service_indicator(const EVP_MD *evp_md) {
+void bssl::HMAC_verify_service_indicator(const EVP_MD *evp_md, size_t key_len) {
+  // Keys shorter than 112 bits are not approved.
+  if (key_len < 14) {
+    return;
+  }
+
   switch (EVP_MD_type(evp_md)) {
     case NID_sha1:
     case NID_sha224:
@@ -313,7 +308,13 @@ void bssl::HMAC_verify_service_indicator(const EVP_MD *evp_md) {
   }
 }
 
-void bssl::TLSKDF_verify_service_indicator(const EVP_MD *md) {
+void bssl::TLSKDF_verify_service_indicator(const EVP_MD *md,
+                                           size_t secret_len) {
+  // Secrets shorter than 112 bits are not approved.
+  if (secret_len < 14) {
+    return;
+  }
+
   // HMAC-SHA{256, 384, 512} are approved for use in the KDF in TLS 1.2. These
   // Key Derivation functions are to be used in the context of the TLS protocol.
   switch (EVP_MD_type(md)) {

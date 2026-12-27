@@ -2629,6 +2629,29 @@ TEST(SSLTest, ECHKeyConsistency) {
                                 key.get()));
   EXPECT_TRUE(ErrorsAreAndClear(
       {{ERR_LIB_SSL, SSL_R_ECH_SERVER_CONFIG_AND_PRIVATE_KEY_MISMATCH}}));
+
+  // Repeat with a P-384 key: matching config succeeds, while cross-KEM
+  // mismatches are rejected.
+  bssl::ScopedEVP_HPKE_KEY p384_key;
+  ASSERT_TRUE(
+      EVP_HPKE_KEY_generate(p384_key.get(), EVP_hpke_p384_hkdf_sha384()));
+  ECHConfigParams p384_params;
+  p384_params.key = p384_key.get();
+  ASSERT_TRUE(MakeECHConfig(&ech_config, p384_params));
+  EXPECT_TRUE(SSL_ECH_KEYS_add(keys.get(), /*is_retry_config=*/1,
+                               ech_config.data(), ech_config.size(),
+                               p384_key.get()));
+  EXPECT_FALSE(SSL_ECH_KEYS_add(keys.get(), /*is_retry_config=*/1,
+                                ech_config.data(), ech_config.size(),
+                                key.get()));
+  EXPECT_TRUE(ErrorsAreAndClear(
+      {{ERR_LIB_SSL, SSL_R_ECH_SERVER_CONFIG_AND_PRIVATE_KEY_MISMATCH}}));
+  ASSERT_TRUE(MakeECHConfig(&ech_config, params));
+  EXPECT_FALSE(SSL_ECH_KEYS_add(keys.get(), /*is_retry_config=*/1,
+                                ech_config.data(), ech_config.size(),
+                                p384_key.get()));
+  EXPECT_TRUE(ErrorsAreAndClear(
+      {{ERR_LIB_SSL, SSL_R_ECH_SERVER_CONFIG_AND_PRIVATE_KEY_MISMATCH}}));
 }
 
 // Test that `SSL_CTX_set1_ech_keys` fails when the config list
@@ -2691,6 +2714,22 @@ TEST(SSLTest, UnsupportedECHConfig) {
                                 key.get()));
   EXPECT_TRUE(
       ErrorsAreAndClear({{ERR_LIB_SSL, SSL_R_UNSUPPORTED_ECH_SERVER_CONFIG}}));
+
+  // HKDF-SHA384 remains rejected even for DHKEM(P-384, HKDF-SHA384).
+  bssl::ScopedEVP_HPKE_KEY p384_key;
+  ASSERT_TRUE(
+      EVP_HPKE_KEY_generate(p384_key.get(), EVP_hpke_p384_hkdf_sha384()));
+  ECHConfigParams p384_unsupported_kdf;
+  p384_unsupported_kdf.key = p384_key.get();
+  p384_unsupported_kdf.cipher_suites = {EVP_HPKE_HKDF_SHA384,
+                                        EVP_HPKE_AES_256_GCM};
+  ASSERT_TRUE(MakeECHConfig(&ech_config, p384_unsupported_kdf));
+  EXPECT_FALSE(SSL_ECH_KEYS_add(keys.get(), /*is_retry_config=*/1,
+                                ech_config.data(), ech_config.size(),
+                                p384_key.get()));
+  EXPECT_TRUE(
+      ErrorsAreAndClear({{ERR_LIB_SSL, SSL_R_UNSUPPORTED_ECH_SERVER_CONFIG}}));
+
   ECHConfigParams unsupported_aead;
   unsupported_aead.key = key.get();
   unsupported_aead.cipher_suites = {EVP_HPKE_HKDF_SHA256, 0xffff};
@@ -12175,6 +12214,56 @@ TEST(SSLTest, PSKClientCallbackMaxIdentityLen) {
       EXPECT_EQ(0u, ERR_get_error());
     }
   }
+}
+
+TEST(SSLTest, ChangeContextWithoutNPNCallback) {
+  UniquePtr<SSL_CTX> server_ctx =
+      CreateContextWithTestCertificate(TLS_method());
+  ASSERT_TRUE(server_ctx);
+  SSL_CTX_set_max_proto_version(server_ctx.get(), TLS1_2_VERSION);
+
+  // An `SSL_CTX` that initially configures NPN, but switches to one that does
+  // not in the certificate callback.
+  UniquePtr<SSL_CTX> server_ctx_npn =
+      CreateContextWithTestCertificate(TLS_method());
+  ASSERT_TRUE(server_ctx_npn);
+  SSL_CTX_set_max_proto_version(server_ctx_npn.get(), TLS1_2_VERSION);
+  SSL_CTX_set_next_protos_advertised_cb(
+      server_ctx_npn.get(),
+      [](SSL *ssl, const uint8_t **out, unsigned *out_len, void *arg) -> int {
+        // We should never get this far.
+        ADD_FAILURE() << "NPN callback should not have been called";
+        return SSL_TLSEXT_ERR_ALERT_FATAL;
+      },
+      nullptr);
+  SSL_CTX_set_cert_cb(
+      server_ctx_npn.get(),
+      [](SSL *ssl, void *arg) -> int {
+        return SSL_set_SSL_CTX(ssl, static_cast<SSL_CTX *>(arg)) != nullptr;
+      },
+      server_ctx.get());
+
+  // Connect with NPN support.
+  UniquePtr<SSL_CTX> client_ctx(SSL_CTX_new(TLS_method()));
+  ASSERT_TRUE(client_ctx);
+  SSL_CTX_set_next_proto_select_cb(
+      client_ctx.get(),
+      [](SSL *ssl, uint8_t **out, uint8_t *out_len, const uint8_t *in,
+         unsigned in_len, void *arg) {
+        // We should never get this far.
+        ADD_FAILURE() << "NPN callback should not have been called";
+        return SSL_TLSEXT_ERR_ALERT_FATAL;
+      },
+      nullptr);
+  UniquePtr<SSL> client, server;
+  ASSERT_TRUE(ConnectClientAndServer(&client, &server, client_ctx.get(),
+                                     server_ctx_npn.get()));
+
+  // NPN should not have been negotiated.
+  const uint8_t *next_proto;
+  unsigned next_proto_len;
+  SSL_get0_next_proto_negotiated(client.get(), &next_proto, &next_proto_len);
+  EXPECT_EQ(0u, next_proto_len);
 }
 
 }  // namespace
